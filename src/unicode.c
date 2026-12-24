@@ -1,143 +1,81 @@
+// UTF-8 encoding and decoding for heredoc identifiers, written from the definition in RFC 3629.
+//
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Grammar Grove contributors
+
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 
-/*
- * UTF-8 <-> UTF-32 conversion
- */
-
-// The following code is adapted from https://stackoverflow.com/a/70760522/910109 under
-// the terms of CC BY-SA 4.0. The function signature and variable names are changed.
-
-#define UTF8_SURROGATE_LOW_BITS 0x7FF
-#define UTF8_MAX_SURROGATE     0xDFFF
-#define UTF8_MAX_FOUR_BYTE   0x10FFFF
-#define UTF8_ONE_BYTE_BITS          7
-#define UTF8_TWO_BYTE_BITS         11
-#define UTF8_TWO_BYTE_PREFIX     0xC0
-#define UTF8_THREE_BYTE_BITS       16
-#define UTF8_THREE_BYTE_PREFIX   0xE0
-#define UTF8_FOUR_BYTE_PREFIX    0xF0
-#define UTF8_CONTINUATION_BYTE   0x80
-#define UTF8_CONTINUATION_MASK   0x3F
-
-/**
- * Ensure that buffer has space for AT LEAST 4 bytes before calling this function,
- *   or a buffer overrun will occur.
- * Returns the number of bytes written to buffer (0-4).
- * If codepoint is a surrogate value, or is out of range for a Unicode codepoint,
- *   writes nothing and returns 0.
- * Surrogate values are integers from 0xD800 to 0xDFFF, inclusive.
- * Valid Unicode codepoint values are non-surrogate integers between
- *   0 and 1_114_111 decimal (0x10_FFFF hex), inclusive.
- */
+// Write the UTF-8 form of `codepoint` to `buffer`, which must hold at least 4 bytes, and return its length.
+// Surrogates and values outside U+0000..U+10FFFF have no UTF-8 form: nothing is written and 0 is returned.
 static size_t codepoint_to_utf8(int32_t codepoint, uint8_t *buffer) {
-    if ((codepoint | UTF8_SURROGATE_LOW_BITS) == UTF8_MAX_SURROGATE
-        || codepoint > UTF8_MAX_FOUR_BYTE
-        || codepoint < 0) {
+    if (codepoint < 0 || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
         return 0;
     }
 
-    int bytes_written = 0;
-
-    if ((codepoint >> UTF8_ONE_BYTE_BITS) == 0) {
-        *buffer++ = codepoint;
-        bytes_written = 1;
-    } else if ((codepoint >> UTF8_TWO_BYTE_BITS) == 0) {
-        *buffer++ = UTF8_TWO_BYTE_PREFIX | (codepoint >> 6);
-        bytes_written = 2;
-    } else if ((codepoint >> UTF8_THREE_BYTE_BITS) == 0) {
-        *buffer++ = UTF8_THREE_BYTE_PREFIX | (codepoint >> 12);
-        bytes_written = 3;
-    } else {
-        *buffer++ = UTF8_FOUR_BYTE_PREFIX | (codepoint >> 18);
-        bytes_written = 4;
-    }
-    // Intentionally falling through each case
-    switch (bytes_written) {
-        case 4:
-            *buffer++ = UTF8_CONTINUATION_BYTE | ((codepoint >> 12) & UTF8_CONTINUATION_MASK);
-            // fall through
-        case 3:
-            *buffer++ = UTF8_CONTINUATION_BYTE | ((codepoint >> 6) & UTF8_CONTINUATION_MASK);
-            // fall through
-        case 2:
-            *buffer++ = UTF8_CONTINUATION_BYTE | (codepoint & UTF8_CONTINUATION_MASK);
-            // fall through
-        default:
-            return bytes_written;
-    }
-}
-
-
-// The following code is adapted from https://codereview.stackexchange.com/q/197548 and replies
-// under the terms of CC BY-SA 4.0. The function signatures and variable names are changed.
-
-#define UTF8_ONE_BYTE_MASK  0b10000000
-#define UTF8_ONE_BYTE_COUNT 0
-
-#define UTF8_TWO_BYTE_MASK  0b11100000
-#define UTF8_TWO_BYTE_COUNT 0b11000000
-
-#define UTF8_THREE_BYTE_MASK  0b11110000
-#define UTF8_THREE_BYTE_COUNT 0b11100000
-
-#define UTF8_FOUR_BYTE_MASK  0b11111000
-#define UTF8_FOUR_BYTE_COUNT 0b11110000
-
-static size_t utf8_codepoint_size(uint8_t text) {
-    if ((text & UTF8_ONE_BYTE_MASK) == UTF8_ONE_BYTE_COUNT) {
+    uint32_t bits = (uint32_t)codepoint;
+    if (bits < 0x80) {
+        buffer[0] = (uint8_t)bits;
         return 1;
     }
 
-    if ((text & UTF8_TWO_BYTE_MASK) == UTF8_TWO_BYTE_COUNT) {
-        return 2;
+    size_t length = bits < 0x800 ? 2 : bits < 0x10000 ? 3 : 4;
+
+    // Continuation bytes carry six bits each, filled from the last one backwards.
+    for (size_t i = length - 1; i > 0; i--) {
+        buffer[i] = (uint8_t)(0x80 | (bits & 0x3F));
+        bits >>= 6;
     }
 
-    if ((text & UTF8_THREE_BYTE_MASK) == UTF8_THREE_BYTE_COUNT) {
-        return 3;
-    }
-
-    return 4;
+    // The lead byte starts with as many one bits as the sequence has bytes.
+    buffer[0] = (uint8_t)((0xF00 >> length) | bits);
+    return length;
 }
 
-static size_t utf8_to_codepoints(int32_t *codepoints, uint8_t *text, size_t byte_count) {
-    size_t n = 0; // index of codepoints
-    size_t i;     // index of text
-    uint32_t b0, b1, b2, b3 = 0;
+// The number of bytes in the sequence that `lead` starts, or 0 if no sequence starts with it.
+static size_t utf8_sequence_length(uint8_t lead) {
+    if (lead < 0x80) {
+        return 1;
+    }
+    if ((lead & 0xE0) == 0xC0) {
+        return 2;
+    }
+    if ((lead & 0xF0) == 0xE0) {
+        return 3;
+    }
+    if ((lead & 0xF8) == 0xF0) {
+        return 4;
+    }
+    return 0;
+}
 
-    for (i = 0; i < byte_count;) {
-        size_t bytes = utf8_codepoint_size(text[i]);
+// Decode `byte_count` bytes of `text` into `codepoints`, which must hold `byte_count` entries, and return how many
+// were written. A byte that does not begin a complete sequence decodes to -1, which matches no input character.
+static size_t utf8_to_codepoints(int32_t *codepoints, const uint8_t *text, size_t byte_count) {
+    size_t count = 0;
+    size_t start = 0;
 
-        switch (bytes) {
-            case 1:
-                codepoints[n] = (text[i] & ~UTF8_ONE_BYTE_MASK);
-                break;
+    while (start < byte_count) {
+        size_t length = utf8_sequence_length(text[start]);
+        int32_t codepoint = -1;
+        size_t consumed = 1;
 
-            case 2:
-                b0 = (text[i]     & ~UTF8_TWO_BYTE_MASK);
-                b1 = (text[i + 1] & UTF8_CONTINUATION_MASK);
-                codepoints[n] = (b0 << 6) | b1;
-                break;
-
-            case 3:
-                b0 = (text[i]     & ~UTF8_THREE_BYTE_MASK);
-                b1 = (text[i + 1] & UTF8_CONTINUATION_MASK);
-                b2 = (text[i + 2] & UTF8_CONTINUATION_MASK);
-                codepoints[n] = (b0 << 12) | (b1 << 6) | b2;
-                break;
-
-            case 4:
-                b0 = (text[i]     & ~UTF8_FOUR_BYTE_MASK);
-                b1 = (text[i + 1] & UTF8_CONTINUATION_MASK);
-                b2 = (text[i + 2] & UTF8_CONTINUATION_MASK);
-                b3 = (text[i + 3] & UTF8_CONTINUATION_MASK);
-                codepoints[n] = (b0 << 18) | (b1 << 12) | (b2 << 6) | b3;
-                break;
+        if (length > 0 && length <= byte_count - start) {
+            uint32_t bits = length == 1 ? text[start] : text[start] & (0x7Fu >> length);
+            size_t i = 1;
+            while (i < length && (text[start + i] & 0xC0) == 0x80) {
+                bits = (bits << 6) | (text[start + i] & 0x3F);
+                i++;
+            }
+            if (i == length) {
+                codepoint = (int32_t)bits;
+                consumed = length;
+            }
         }
 
-        i += bytes;
-        n++;
+        codepoints[count++] = codepoint;
+        start += consumed;
     }
 
-    return n;
+    return count;
 }
