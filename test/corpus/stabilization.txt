@@ -1,0 +1,499 @@
+================================================================================
+macro definitions are opaque templates
+================================================================================
+macro define_reader(name, &block)
+  def {{name.id}}
+    if @{{name.id}}
+      "end"
+    end
+  end
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (macro_def
+    (identifier)
+    (param_list
+      (param
+        (identifier))
+      (block_param
+        (identifier)))
+    (macro_body)))
+
+================================================================================
+private macro with a fun inside
+================================================================================
+private macro define_add(name, type)
+  fun {{name}}(a : {{type}}, b : {{type}}) : {{type}}
+    a &+ b
+  end
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (macro_def
+    (identifier)
+    (param_list
+      (param
+        (identifier))
+      (param
+        (identifier)))
+    (macro_body)))
+
+================================================================================
+macro control and expressions
+================================================================================
+{% if flag?(:fast) %}
+  MODE = {{ 1 + 1 }}
+{% end %}
+def to_{{kind.id}}? : Int{{bits}}
+  value{{index}} = Box{{bits}}.new
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (macro_control)
+  (const_assign
+    (constant)
+    (macro_expression))
+  (macro_control)
+  (method_def
+    (identifier)
+    (constant)
+    (assign
+      (identifier)
+      (call
+        (constant)
+        (identifier)))))
+
+================================================================================
+lib declarations
+================================================================================
+@[Link("demo")]
+lib LibDemo
+  VERSION = 3
+  alias Handle = Void*
+  type Session = Void*
+
+  struct Point
+    x, y : Int32
+    next : Point*
+  end
+
+  union Value
+    number : Int64
+    text : UInt8*
+  end
+
+  $counter : Int32
+
+  fun open = demo_open(path : UInt8*, flags : Int32, ...) : Handle
+  fun close(handle : Handle)
+end
+
+fun entry(argc : Int32) : Int32
+  argc
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (annotation
+    (constant)
+    (argument_list
+      (string)))
+  (lib_def
+    (constant)
+    (const_assign
+      (constant)
+      (integer))
+    (alias
+      (constant)
+      (pointer_type
+        (constant)))
+    (type_def
+      (constant)
+      (pointer_type
+        (constant)))
+    (struct_def
+      (constant)
+      (c_field
+        (identifier)
+        (identifier)
+        (constant))
+      (c_field
+        (identifier)
+        (pointer_type
+          (constant))))
+    (union_def
+      (constant)
+      (c_field
+        (identifier)
+        (constant))
+      (c_field
+        (identifier)
+        (pointer_type
+          (constant))))
+    (global_var_def
+      (global_var)
+      (constant))
+    (fun_def
+      (identifier)
+      (identifier)
+      (fun_param_list
+        (fun_param
+          (identifier)
+          (pointer_type
+            (constant)))
+        (fun_param
+          (identifier)
+          (constant)))
+      (constant))
+    (fun_def
+      (identifier)
+      (fun_param_list
+        (fun_param
+          (identifier)
+          (constant)))))
+  (fun_def
+    (identifier)
+    (fun_param_list
+      (fun_param
+        (identifier)
+        (constant)))
+    (constant)
+    (identifier)))
+
+================================================================================
+out arguments, pointers and uninitialized
+================================================================================
+LibDemo.measure(handle, out width, out @height)
+buffer = uninitialized UInt8[64]
+size = sizeof(UInt8*) &* count
+@head : Node* = Pointer(Node).null
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (constant)
+    (identifier)
+    (argument_list
+      (identifier)
+      (out_argument
+        (identifier))
+      (out_argument
+        (instance_var))))
+  (assign
+    (identifier)
+    (index_call
+      (uninitialized
+        (constant))
+      (argument_list
+        (integer))))
+  (assign
+    (identifier)
+    (op_call
+      (sizeof
+        (pointer_type
+          (constant)))
+      (operator)
+      (identifier)))
+  (type_declaration
+    (instance_var)
+    (pointer_type
+      (constant))
+    (call
+      (generic_instance_type
+        (constant)
+        (param_list
+          (constant)))
+      (identifier))))
+
+================================================================================
+select statement
+================================================================================
+select
+when value = input.receive
+  total += value
+when done.send(total)
+else
+  wait
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (select
+    (when
+      (assign
+        (identifier)
+        (call
+          (identifier)
+          (identifier)))
+      (op_assign
+        (identifier)
+        (identifier)))
+    (when
+      (call
+        (identifier)
+        (identifier)
+        (argument_list
+          (identifier))))
+    (else
+      (identifier))))
+
+================================================================================
+case without a subject
+================================================================================
+case
+when count > 1
+  many
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (case
+    (when
+      (op_call
+        (identifier)
+        (operator)
+        (integer))
+      (identifier))))
+
+================================================================================
+short block chains
+================================================================================
+items.map(&.name.upcase)
+items.each &.value.close
+items.find(&.parts[name]?)
+items.tap(&.label = text)
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (block_argument
+        (call
+          (implicit_object_call
+            (identifier))
+          (identifier)))))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (block_argument
+        (call
+          (implicit_object_call
+            (identifier))
+          (identifier)))))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (block_argument
+        (call
+          (implicit_object_call
+            (identifier))
+          (argument_list
+            (identifier))))))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (block_argument
+        (implicit_object_call
+          (identifier)
+          (argument_list
+            (identifier)))))))
+
+================================================================================
+nilable and casts
+================================================================================
+Int32?.from_text(raw)
+accepts(String?)
+value.as Node*
+value.as?(Entry)
+flag ? 1 : 0
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (nilable_type
+      (constant))
+    (identifier)
+    (argument_list
+      (identifier)))
+  (call
+    (identifier)
+    (argument_list
+      (nilable_type
+        (constant))))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (pointer_type
+        (constant))))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (constant)))
+  (conditional
+    (identifier)
+    (integer)
+    (integer)))
+
+================================================================================
+typed literals
+================================================================================
+Set{1, 2}
+Table{"a" => 1}
+empty = Bytes[]
+[first, *rest]
+--------------------------------------------------------------------------------
+
+(source_file
+  (tuple
+    (constant)
+    (integer)
+    (integer))
+  (hash
+    (constant)
+    (hash_entry
+      (string)
+      (integer)))
+  (assign
+    (identifier)
+    (index_call
+      (constant)))
+  (array
+    (identifier)
+    (splat
+      (identifier))))
+
+================================================================================
+keywords as names
+================================================================================
+property end : Int32
+out = value.to_unsafe
+record Span, begin : Int32, end : Int32
+getter fun : Function
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (type_declaration
+        (identifier)
+        (constant))))
+  (assign
+    (identifier)
+    (call
+      (identifier)
+      (identifier)))
+  (call
+    (identifier)
+    (argument_list
+      (constant)
+      (type_declaration
+        (identifier)
+        (constant))
+      (type_declaration
+        (identifier)
+        (constant))))
+  (call
+    (identifier)
+    (argument_list
+      (type_declaration
+        (identifier)
+        (constant)))))
+
+================================================================================
+abstract definitions
+================================================================================
+abstract class Shape
+  private abstract def area : Float64
+  abstract def name
+
+  def to_s
+    name
+  end
+end
+--------------------------------------------------------------------------------
+
+(source_file
+  (class_def
+    (constant)
+    (abstract_method_def
+      (identifier)
+      (constant))
+    (abstract_method_def
+      (identifier))
+    (method_def
+      (identifier)
+      (identifier))))
+
+================================================================================
+proc pointers and global calls
+================================================================================
+callback = ->handle_signal(Int32)
+printer = ->puts
+::raise "stopped"
+--------------------------------------------------------------------------------
+
+(source_file
+  (assign
+    (identifier)
+    (proc_pointer
+      (identifier)
+      (constant)))
+  (assign
+    (identifier)
+    (proc_pointer
+      (identifier)))
+  (call
+    (identifier)
+    (argument_list
+      (string))))
+
+================================================================================
+escapes at the start of an indented heredoc line
+================================================================================
+text = <<-TEXT
+  first\r
+  \r
+  TEXT
+--------------------------------------------------------------------------------
+
+(source_file
+  (assign
+    (identifier)
+    (heredoc_start))
+  (heredoc_body
+    (heredoc_content)
+    (string_escape_sequence)
+    (heredoc_content)
+    (heredoc_content)
+    (string_escape_sequence)
+    (heredoc_content)
+    (heredoc_end)))
+
+================================================================================
+escaped macro tag in a regex
+================================================================================
+source.sub(/\{%\s*end/, "")
+# a comment with %}
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (regex
+        (regex_escape_sequence)
+        (regex_escape_sequence))
+      (string)))
+  (comment))

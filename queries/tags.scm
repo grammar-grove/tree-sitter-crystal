@@ -55,3 +55,21 @@
 (class_def
   superclass: [(constant) @name
                (generic_instance_type . (constant) @name)]) @reference.class
+
+; `macro define_reader(name)`
+(macro_def
+  name: (_) @name) @definition.macro
+
+; `lib LibDemo` and the types and functions it binds
+(lib_def
+  name: (constant) @name) @definition.module
+
+(union_def
+  name: (constant) @name) @definition.class
+
+(type_def
+  name: (constant) @name) @definition.type
+
+; `fun open(path : UInt8*)` in a `lib`, or exported from Crystal at top level
+(fun_def
+  name: (identifier) @name) @definition.function

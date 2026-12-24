@@ -16,6 +16,24 @@ This grammar is consumed by [tree-sitter-language-pack](https://github.com/xberg
 pins it by commit. Versions are GitHub tags and releases; it is not published to any package registry. To release, raise
 `metadata.version` in `tree-sitter.json`: CI tags it once the checks pass on `main`.
 
+## Known limitations
+
+The grammar reads a source file as written, without expanding macros, so these leave an `ERROR` node:
+
+- `{% %}` tags that split or replace part of a construct: two alternative `def` headers closed by one `end`, a macro
+  `if` with a different constant or value in each branch inside parentheses, or branches of bare list elements.
+- Macro expressions standing for syntax rather than a name or a value: an operator (`a {{op}} b`), a whole parameter
+  or element list, or part of a number (`1_{{suffix.id}}`).
+- Escaped macro tags (`\{% %}`) spread over several lines.
+
+Also not parsed:
+
+- `union` used as the name of a method called without parentheses.
+- A pointer to a static array in an expression or macro argument, such as `value : Int32[2]*`.
+- A typed hash literal with a space before the brace passed as a named argument (`headers: Headers {"a" => "b"}`).
+
+The body of a `macro` is a template and is one `macro_body` token.
+
 ## Develop
 
 Install [mise](https://mise.jdx.dev) and a C compiler, then:

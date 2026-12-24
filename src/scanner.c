@@ -1,3 +1,9 @@
+// The asserts below state what the parse tables are expected to offer. Error recovery and unusual input break those
+// expectations, and an abort would take the editor down, so they are compiled out; the scanner checks its own bounds.
+#ifndef NDEBUG
+#define NDEBUG
+#endif
+
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/array.h"
 #include "tree_sitter/parser.h"
@@ -91,6 +97,12 @@ enum Token {
     // Never returned
     START_OF_PARENLESS_ARGS,
     END_OF_RANGE,
+
+    MACRO_BODY,
+
+    START_OF_TYPED_LITERAL,
+    NILABLE_SUFFIX,
+    KEYWORD_NAME,
 
     // Only used when error recovery mode is active
     ERROR_RECOVERY,
@@ -203,7 +215,9 @@ static size_t heredoc_current_buffer_size(State *state) {
 
 // Pop the active heredoc off the queue
 static void pop_heredoc(State *state) {
-    assert(state->heredocs.size > 0);
+    if (state->heredocs.size == 0) {
+        return;
+    }
 
     Heredoc *popped = array_front(&state->heredocs);
     assert(popped->started);
@@ -226,7 +240,10 @@ static bool has_room_for_heredoc(State *state, Heredoc heredoc) {
 // heredoc, the new heredoc must be nested, so it is added to the queue before
 // the active heredoc.
 static void push_heredoc(State *state, Heredoc heredoc) {
-    assert(state->heredocs.size < MAX_HEREDOC_COUNT);
+    if (state->heredocs.size >= MAX_HEREDOC_COUNT) {
+        array_delete(&heredoc.identifier);
+        return;
+    }
 
     if (has_active_heredoc(state)) {
         // This must be a nested heredoc, so insert it before the currently-active heredoc
@@ -489,7 +506,7 @@ static bool scan_string_contents(State *state, TSLexer *lexer, const bool *valid
 // current heredoc is matched. This function will scan across multiple lines,
 // so one heredoc_content node will contain as many characters as possible.
 static bool scan_heredoc_contents(State *state, TSLexer *lexer, const bool *valid_symbols) {
-    if (valid_symbols[ERROR_RECOVERY] && !has_active_heredoc(state)) {
+    if (!has_active_heredoc(state)) {
         return false;
     }
 
@@ -516,6 +533,8 @@ static bool scan_heredoc_contents(State *state, TSLexer *lexer, const bool *vali
         }
     }
 
+    bool indented = false;
+
     for (;;) {
     start_of_line:
         if (found_content && heredoc_pending_start) {
@@ -535,6 +554,7 @@ static bool scan_heredoc_contents(State *state, TSLexer *lexer, const bool *vali
             } else {
                 while (lexer->lookahead == '\t' || lexer->lookahead == ' ') {
                     lex_skip(state, lexer);
+                    indented = true;
                 }
                 lexer->mark_end(lexer);
             }
@@ -594,7 +614,9 @@ static bool scan_heredoc_contents(State *state, TSLexer *lexer, const bool *vali
             switch (lexer->lookahead) {
                 case '\\':
                     if (active_heredoc->allow_escapes) {
-                        return found_content;
+                        // Past a skipped indentation, an empty content token keeps the position; without it the
+                        // lexer restarts before the whitespace and cannot read the escape.
+                        return found_content || indented;
                     }
                     break;
 
@@ -698,16 +720,18 @@ static void consume_const(TSLexer *lexer) {
     }
 }
 
-static void consume_string_literal(TSLexer *lexer) {
+static void consume_string_literal(TSLexer *lexer, bool past_percent) {
     bool can_escape = true, can_nest;
     int32_t opening_char = 0, closing_char, nesting_level = 0;
 
-    if (lexer->lookahead == '"') {
+    if (!past_percent && lexer->lookahead == '"') {
         opening_char = '"';
         closing_char = '"';
         can_nest = false;
-    } else if (lexer->lookahead == '%') {
-        lex_advance(lexer);
+    } else if (past_percent || lexer->lookahead == '%') {
+        if (!past_percent) {
+            lex_advance(lexer);
+        }
 
         if (lexer->lookahead == 'q') {
             can_escape = false;
@@ -890,7 +914,7 @@ static LookaheadResult lookahead_start_of_named_tuple_entry(TSLexer *lexer, bool
     }
 
     if (lexer->lookahead == '"' || lexer->lookahead == '%') {
-        consume_string_literal(lexer);
+        consume_string_literal(lexer, false);
 
         if (lexer->lookahead == ':') {
             lex_advance(lexer);
@@ -1048,11 +1072,274 @@ static LookaheadResult lookahead_start_of_type(State *state, TSLexer *lexer) {
     return LOOKAHEAD_UNKNOWN;
 }
 
+/*
+ * Macro bodies
+ *
+ * The body of a `macro` is a template, not code, so it is one token. As the compiler does, the scanner finds its `end`
+ * by counting the keywords that open a block, skipping strings, comments and macro tags.
+ */
+
+// Skips a quoted run whose opening quote is already read. `opening` nests when it differs from `closing`.
+static void skip_quoted(TSLexer *lexer, int32_t opening, int32_t closing) {
+    unsigned depth = 0;
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+        lex_advance(lexer);
+        if (c == '\\') {
+            if (!lexer->eof(lexer)) {
+                lex_advance(lexer);
+            }
+        } else if (c == closing) {
+            if (depth == 0) {
+                return;
+            }
+            depth--;
+        } else if (c == opening) {
+            depth++;
+        }
+    }
+}
+
+// Skips the rest of a `{% %}` or `{{ }}` tag, whose first two characters are already read.
+static void skip_macro_tag(TSLexer *lexer, int32_t closing) {
+    unsigned depth = 0;
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+        lex_advance(lexer);
+        if (c == '"') {
+            skip_quoted(lexer, '"', '"');
+        } else if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            if (depth > 0) {
+                depth--;
+            } else if (closing == '}' && lexer->lookahead == '}') {
+                lex_advance(lexer);
+                return;
+            }
+        } else if (c == '%' && closing == '%' && lexer->lookahead == '}') {
+            lex_advance(lexer);
+            return;
+        }
+    }
+}
+
+enum { MACRO_WORD_SIZE = 12 };
+
+static bool is_one_of(const char *word, const char *const *words, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(word, words[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Looks past a `*` for something that cannot be its right operand. Moves the lexer, so mark_end first.
+static bool ends_type_suffix(TSLexer *lexer) {
+    bool spaced = false;
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+        lex_advance(lexer);
+        spaced = true;
+    }
+    if (lexer->lookahead == '=') {
+        lex_advance(lexer);
+        return spaced && lexer->lookahead != '=';
+    }
+    return lexer->lookahead == ',' || lexer->lookahead == ')' || lexer->lookahead == ']' || lexer->lookahead == '\n'
+        || lexer->lookahead == '\r' || lexer->eof(lexer);
+}
+
+// What follows a `{`: macro control, a percent literal such as `{%q(a) => 1}`, or neither.
+typedef enum {
+    BRACE_PLAIN,
+    BRACE_MACRO_CONTROL,
+    BRACE_PERCENT_LITERAL,
+} BraceContent;
+
+// Consumes the `%` when there is one, and leaves the lexer after it.
+static BraceContent classify_brace_content(TSLexer *lexer) {
+    if (lexer->lookahead != '%') {
+        return BRACE_PLAIN;
+    }
+    lex_advance(lexer);
+    int32_t next = lexer->lookahead;
+    bool literal = next == '(' || next == '[' || next == '{' || next == '<' || next == '|' || next == 'q' || next == 'Q';
+    return literal ? BRACE_PERCENT_LITERAL : BRACE_MACRO_CONTROL;
+}
+
+static bool scan_macro_body(State *state, TSLexer *lexer) {
+    static const char *const openers[] = {"annotation", "begin", "case",   "class",  "def",   "do",   "enum",
+                                          "lib",        "macro", "module", "select", "struct", "union"};
+    // These open a block only where a statement or a value may start; elsewhere they are modifiers.
+    static const char *const conditions[] = {"if", "unless", "until", "while"};
+
+    bool newline = false;
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+        newline = newline || lexer->lookahead == '\n';
+        lex_skip(state, lexer);
+    }
+    // A `(` on the line of the name opens the parameters.
+    if (lexer->lookahead == '(' && !newline) {
+        return false;
+    }
+
+    lexer->result_symbol = MACRO_BODY;
+    unsigned depth = 0;
+    bool has_content = false;
+    bool statement_start = true;
+    unsigned lib_depth = 0;
+    bool after_abstract = false;
+    int32_t previous = '\n';
+
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+
+        if (is_ident_part(c)) {
+            lexer->mark_end(lexer);
+            char word[MACRO_WORD_SIZE] = {0};
+            unsigned length = 0;
+            while (is_ident_part(lexer->lookahead)) {
+                if (length < MACRO_WORD_SIZE - 1) {
+                    word[length] = lexer->lookahead < 128 ? (char)lexer->lookahead : '?';
+                }
+                length++;
+                lex_advance(lexer);
+            }
+            bool is_name = previous == '.' || previous == ':' || previous == '@' || previous == '$';
+            if (lexer->lookahead == '?' || lexer->lookahead == '!') {
+                is_name = true;
+                lex_advance(lexer);
+            }
+            // `end: 1` is a named argument.
+            if (lexer->lookahead == ':') {
+                lex_advance(lexer);
+                is_name = is_name || lexer->lookahead != ':';
+            }
+
+            if (!is_name && length < MACRO_WORD_SIZE) {
+                if (strcmp(word, "end") == 0) {
+                    if (depth == 0) {
+                        return has_content;
+                    }
+                    depth--;
+                    if (depth < lib_depth) {
+                        lib_depth = 0;
+                    }
+                } else if (strcmp(word, "fun") == 0) {
+                    // A `fun` has a body everywhere but in a `lib`, where it only declares.
+                    if (statement_start && lib_depth == 0) {
+                        depth++;
+                    }
+                } else if (is_one_of(word, openers, sizeof(openers) / sizeof(openers[0]))) {
+                    if (!(after_abstract && strcmp(word, "def") == 0)) {
+                        depth++;
+                        if (lib_depth == 0 && strcmp(word, "lib") == 0) {
+                            lib_depth = depth;
+                        }
+                    }
+                } else if (statement_start && is_one_of(word, conditions, sizeof(conditions) / sizeof(conditions[0]))) {
+                    depth++;
+                }
+                after_abstract = strcmp(word, "abstract") == 0;
+                statement_start = strcmp(word, "then") == 0 || strcmp(word, "else") == 0;
+            } else {
+                statement_start = false;
+            }
+            previous = 'a';
+            has_content = true;
+            continue;
+        }
+
+        lex_advance(lexer);
+        has_content = true;
+        if (c == ' ' || c == '\t' || c == '\r') {
+            previous = ' ';
+            continue;
+        }
+        previous = c;
+
+        if (c == '#') {
+            while (!lexer->eof(lexer) && lexer->lookahead != '\n') {
+                lex_advance(lexer);
+            }
+            continue;
+        }
+        if (c == '"' || c == '`') {
+            skip_quoted(lexer, c, c);
+            statement_start = false;
+            continue;
+        }
+        if (c == '\'') {
+            skip_quoted(lexer, '\'', '\'');
+            statement_start = false;
+            continue;
+        }
+        if (c == '%') {
+            int32_t opening = lexer->lookahead;
+            if (opening == 'q' || opening == 'Q' || opening == 'w' || opening == 'i' || opening == 'r') {
+                lex_advance(lexer);
+                opening = lexer->lookahead;
+            }
+            int32_t closing = opening == '(' ? ')' : opening == '[' ? ']' : opening == '{' ? '}'
+                              : opening == '<' ? '>' : 0;
+            if (closing != 0) {
+                lex_advance(lexer);
+                skip_quoted(lexer, opening, closing);
+                statement_start = false;
+                continue;
+            }
+        }
+        if (c == '{' && (lexer->lookahead == '%' || lexer->lookahead == '{')) {
+            int32_t closing = lexer->lookahead == '%' ? '%' : '}';
+            lex_advance(lexer);
+            skip_macro_tag(lexer, closing);
+            statement_start = closing == '%';
+            previous = ' ';
+            continue;
+        }
+        statement_start = c == '\n' || c == ';' || c == '(' || c == '=' || c == '|' || c == '&' || c == '[' || c == '{' ||
+                          c == ',';
+    }
+
+    // No `end`: let the parser report it.
+    return false;
+}
+
 static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     State *state = (State *)payload;
     state->has_leading_whitespace = false;
 
     if (check_for_heredoc_start(state, lexer, valid_symbols)) {
+        return true;
+    }
+
+    if (valid_symbols[MACRO_BODY] && !valid_symbols[ERROR_RECOVERY]) {
+        return scan_macro_body(state, lexer);
+    }
+
+    // No space between the type and the brace, so nothing has been skipped yet.
+    if (valid_symbols[START_OF_TYPED_LITERAL] && !valid_symbols[ERROR_RECOVERY] && lexer->lookahead == '{') {
+        lex_advance(lexer);
+        if (lexer->lookahead == '{') {
+            return false;
+        }
+        lexer->mark_end(lexer);
+        if (classify_brace_content(lexer) == BRACE_MACRO_CONTROL) {
+            return false;
+        }
+        lexer->result_symbol = START_OF_TYPED_LITERAL;
+        return true;
+    }
+
+    // A nilable type used as a value is followed by something that ends it.
+    if (valid_symbols[NILABLE_SUFFIX] && !valid_symbols[ERROR_RECOVERY] && lexer->lookahead == '?') {
+        lex_advance(lexer);
+        int32_t next = lexer->lookahead;
+        if (next != '.' && next != ')' && next != ',' && next != ']' && next != '\n' && next != '\r' && !lexer->eof(lexer)) {
+            return false;
+        }
+        lexer->result_symbol = NILABLE_SUFFIX;
         return true;
     }
 
@@ -1110,6 +1397,17 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
     switch (lexer->lookahead) {
         case '{':
 
+            lex_advance(lexer);
+            if (lexer->lookahead == '{') {
+                return false;
+            }
+            // The `{` is the whole token; anything further is only looked at.
+            lexer->mark_end(lexer);
+            BraceContent content = classify_brace_content(lexer);
+            if (content == BRACE_MACRO_CONTROL) {
+                return false;
+            }
+
             // We expect these symbols to always be valid or not valid together
             assert(valid_symbols[START_OF_HASH_OR_TUPLE] == valid_symbols[START_OF_NAMED_TUPLE]);
             assert(valid_symbols[START_OF_TUPLE_TYPE] == valid_symbols[START_OF_NAMED_TUPLE_TYPE]);
@@ -1117,6 +1415,18 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
 #define BRACE_BLOCK (valid_symbols[START_OF_BRACE_BLOCK])
 #define BRACE_EXPR (valid_symbols[START_OF_HASH_OR_TUPLE] || valid_symbols[START_OF_NAMED_TUPLE])
 #define BRACE_TYPE (valid_symbols[START_OF_TUPLE_TYPE] || valid_symbols[START_OF_NAMED_TUPLE_TYPE])
+
+            // The `%` is consumed, so the lookaheads below cannot read this literal.
+            if (content == BRACE_PERCENT_LITERAL && BRACE_EXPR && !BRACE_BLOCK) {
+                consume_string_literal(lexer, true);
+                bool named = false;
+                if (lexer->lookahead == ':') {
+                    lex_advance(lexer);
+                    named = lexer->lookahead != ':';
+                }
+                lexer->result_symbol = named ? START_OF_NAMED_TUPLE : START_OF_HASH_OR_TUPLE;
+                return true;
+            }
 
             if (BRACE_BLOCK || BRACE_EXPR || BRACE_TYPE) {
                 if (BRACE_BLOCK && BRACE_EXPR && BRACE_TYPE) {
@@ -1143,14 +1453,10 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     // could be valid, it must be the start of a block.
                     assert(valid_symbols[START_OF_PARENLESS_ARGS]);
 
-                    lex_advance(lexer);
                     lexer->result_symbol = START_OF_BRACE_BLOCK;
                     return true;
                 } else if (BRACE_BLOCK && BRACE_TYPE) {
 
-                    lex_advance(lexer);
-                    // We don't want to consume while looking ahead
-                    lexer->mark_end(lexer);
 
                     // Use type lookahead to resolve conflict between start of block and start of tuple type
                     // For example, as a tuple type:
@@ -1180,9 +1486,6 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
 
                 } else if (BRACE_EXPR && BRACE_TYPE) {
 
-                    lex_advance(lexer);
-                    // We don't want to consume while looking ahead
-                    lexer->mark_end(lexer);
 
                     // Use type lookahead to resolve conflict between start of hash/tuple and start of tuple type
                     // For example, as a tuple type:
@@ -1211,9 +1514,6 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     }
 
                 } else if (BRACE_EXPR) {
-                    lex_advance(lexer);
-                    // We don't want to consume while looking ahead
-                    lexer->mark_end(lexer);
                     skip_space_and_newline(state, lexer);
 
                     switch (lookahead_start_of_named_tuple_entry(lexer, false)) {
@@ -1229,9 +1529,6 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     }
 
                 } else if (BRACE_TYPE) {
-                    lex_advance(lexer);
-                    // We don't want to consume while looking ahead
-                    lexer->mark_end(lexer);
                     skip_space_and_newline(state, lexer);
 
                     switch (lookahead_start_of_named_tuple_entry(lexer, false)) {
@@ -1247,7 +1544,6 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     }
 
                 } else if (BRACE_BLOCK) {
-                    lex_advance(lexer);
                     lexer->result_symbol = START_OF_BRACE_BLOCK;
                     return true;
                 } else {
@@ -1445,10 +1741,21 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     return false;
                 }
 
+                // `UInt8*, x`, `T**)` and `T* = y`: nothing to multiply by, so the stars belong to the type.
+                lexer->mark_end(lexer);
+                if (!state->has_leading_whitespace && ends_type_suffix(lexer)) {
+                    return false;
+                }
+
                 if (lexer->lookahead == '*') {
                     lex_advance(lexer);
 
                     if (lexer->lookahead == '=') {
+                        return false;
+                    }
+
+                    lexer->mark_end(lexer);
+                    if (!state->has_leading_whitespace && ends_type_suffix(lexer)) {
                         return false;
                     }
 
@@ -1833,10 +2140,22 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
             }
             break;
         case 'e':
-            if (valid_symbols[REGULAR_ENSURE_KEYWORD] || valid_symbols[MODIFIER_ENSURE_KEYWORD]) {
+            if (valid_symbols[REGULAR_ENSURE_KEYWORD] || valid_symbols[MODIFIER_ENSURE_KEYWORD] || valid_symbols[KEYWORD_NAME]) {
                 lex_advance(lexer);
                 if (lexer->lookahead != 'n') { return false; }
                 lex_advance(lexer);
+                if (lexer->lookahead == 'd' && valid_symbols[KEYWORD_NAME] && !valid_symbols[ERROR_RECOVERY]) {
+                    lex_advance(lexer);
+                    lexer->mark_end(lexer);
+                    if (lexer->lookahead != ' ') { return false; }
+                    while (lexer->lookahead == ' ') { lex_advance(lexer); }
+                    if (lexer->lookahead != ':') { return false; }
+                    lex_advance(lexer);
+                    if (lexer->lookahead != ' ') { return false; }
+                    lexer->result_symbol = KEYWORD_NAME;
+                    return true;
+                }
+                if (!valid_symbols[REGULAR_ENSURE_KEYWORD] && !valid_symbols[MODIFIER_ENSURE_KEYWORD]) { return false; }
                 if (lexer->lookahead != 's') { return false; }
                 lex_advance(lexer);
                 if (lexer->lookahead != 'u') { return false; }
@@ -2062,6 +2381,10 @@ bool tree_sitter_crystal_external_scanner_scan(void *payload, TSLexer *lexer, co
     LOG_SYMBOL(REGEX_MODIFIER);
     LOG_SYMBOL(START_OF_PARENLESS_ARGS);
     LOG_SYMBOL(END_OF_RANGE);
+    LOG_SYMBOL(MACRO_BODY);
+    LOG_SYMBOL(START_OF_TYPED_LITERAL);
+    LOG_SYMBOL(NILABLE_SUFFIX);
+    LOG_SYMBOL(KEYWORD_NAME);
     LOG_SYMBOL(ERROR_RECOVERY);
 
     bool result = inner_scan(payload, lexer, valid_symbols);

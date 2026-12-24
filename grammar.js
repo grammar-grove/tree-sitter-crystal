@@ -122,12 +122,21 @@ module.exports = grammar({
     $._start_of_parenless_args,
     $._end_of_range,
 
+    // The template text of a `macro`, up to the `end` that closes it.
+    $.macro_body,
+    // A `{` right after a type name, which opens a literal of that type.
+    $._start_of_typed_literal,
+    // The `?` of `String?.from_json`, as opposed to the one of a ternary.
+    $._nilable_suffix,
+    // `end` naming something, as in `getter end : Int32`.
+    $._keyword_name,
+
     // This symbol is not used in the grammar. It signals to the scanner when
     // error recovery mode is active.
     $._error_recovery,
   ],
 
-  extras: ($) => [/\s/, $._line_continuation, $.comment, $.heredoc_body],
+  extras: ($) => [/\s/, $._line_continuation, $.comment, $.heredoc_body, $.macro_control],
 
   word: ($) => $.identifier,
 
@@ -186,7 +195,6 @@ module.exports = grammar({
     ["ampersand_block_call", "no_block_call"],
 
     // Ensure `(1; 2)` is considered an `expressions` node, but `(1)` is just an integer
-    [$._parenthesized_statement, $._statements],
 
     // Ensure `[] of A | B` parses as `[] of (A | B)`
     [$.union_type, $.array],
@@ -202,6 +210,12 @@ module.exports = grammar({
   ],
 
   conflicts: ($) => [
+    [$._implicit_object_chain, $.block_argument],
+    [$.proc_type, $.type_instance_param_list],
+    [$.constant, $._type],
+    [$.constant],
+    [$.argument_list_with_parens, $.argument_list_with_parens_and_block],
+    [$.argument_list_no_parens, $.argument_list_no_parens_with_block],
     // When the parser is in this state:
     //   { {} of A => B,
     //                 ^
@@ -288,14 +302,174 @@ module.exports = grammar({
         $.return,
         $.next,
         $.break,
-        // TODO:
-        // lib
-        // fun def
-        // macro def
-        // union
-        // lib variables
-        // lib type
+
+        $.lib_def,
+        $.fun_def,
+        $.macro_def,
+        $.visibility_modifier,
       ),
+
+    // `private getter name`; definitions carry their own `private`.
+    visibility_modifier: ($) =>
+      seq(
+        field("visibility", choice("private", "protected")),
+        field("definition", choice($.call, $.identifier, $.lib_def, $.fun_def)),
+      ),
+
+    macro_control: ($) =>
+      token(
+        choice(
+          seq("{%", /([^%"]|"([^"\\]|\\[\s\S])*"|%+[^%}"])*/, /%+\}/),
+          // An escaped tag stays on its line, so that `/\{%\s*end/` in a regex is left alone.
+          /\\\{%([^%\n]|%+[^%}\n])*%+\}/,
+        ),
+      ),
+
+    // A name a macro completes: `to_u{{n}}!`.
+    macro_identifier: ($) =>
+      token(
+        choice(
+          seq(
+            ident_start,
+            repeat(ident_part),
+            repeat1(seq("{{", /[^{}]*/, "}}", repeat(ident_part))),
+            optional(/[?!=]/),
+          ),
+          seq(
+            "{{",
+            /[^{}]*/,
+            "}}",
+            repeat1(ident_part),
+            repeat(seq("{{", /[^{}]*/, "}}", repeat(ident_part))),
+            optional(/[?!=]/),
+          ),
+          seq("{{", /[^{}]*/, "}}", /[?!]/),
+        ),
+      ),
+
+    macro_expression: ($) => token(seq(/\\?\{\{/, /([^{}"]|"([^"\\]|\\.)*"|\{([^{}]|\{[^{}]*\})*\}|\}[^}])*/, "}}")),
+
+    macro_def: ($) => {
+      const name = field(
+        "name",
+        choice($.identifier, alias($.identifier_method_call, $.identifier), alias($._operator_token, $.operator)),
+      );
+      const params = seq(token.immediate("("), field("params", optional($.param_list)), ")");
+
+      return seq(optional("private"), "macro", name, optional(params), field("body", optional($.macro_body)), "end");
+    },
+
+    lib_def: ($) =>
+      seq("lib", field("name", alias($._constant_segment, $.constant)), separated($, $._lib_member), "end"),
+
+    _lib_member: ($) =>
+      choice(
+        alias($._lib_fun, $.fun_def),
+        alias($._c_struct, $.struct_def),
+        $.union_def,
+        $.enum_def,
+        $.alias,
+        $.type_def,
+        $.const_assign,
+        $.annotation,
+        $.global_var_def,
+      ),
+
+    _fun_signature: ($) =>
+      seq(
+        "fun",
+        field(
+          "name",
+          choice($.identifier, alias($._constant_segment, $.identifier), alias($.macro_identifier, $.identifier)),
+        ),
+        optional(
+          seq(
+            "=",
+            field(
+              "real_name",
+              choice(
+                $.identifier,
+                alias($._constant_segment, $.identifier),
+                alias($._macro_constant, $.identifier),
+                alias($.macro_identifier, $.identifier),
+                $.string,
+              ),
+            ),
+          ),
+        ),
+        optional(seq(choice("(", token.immediate("(")), field("params", optional($.fun_param_list)), ")")),
+        optional(seq(":", field("type", $._bare_type))),
+      ),
+
+    _lib_fun: ($) => $._fun_signature,
+
+    // A C ABI function defined in Crystal has a body.
+    fun_def: ($) => seq($._fun_signature, $._terminator, optional($._statements), "end"),
+
+    fun_param_list: ($) => {
+      const param = choice($.fun_param, $._bare_type, "...");
+
+      return seq(param, repeat(seq(",", param)), optional(","));
+    },
+
+    fun_param: ($) =>
+      seq(
+        field("name", choice($.identifier, alias($._constant_segment, $.identifier))),
+        ":",
+        field("type", $._bare_type),
+      ),
+
+    _c_struct: ($) =>
+      seq(
+        "struct",
+        field("name", alias($._constant_segment, $.constant)),
+        separated($, choice($.c_field, $.c_include)),
+        "end",
+      ),
+
+    c_include: ($) => seq("include", $.constant),
+
+    union_def: ($) =>
+      seq("union", field("name", alias($._constant_segment, $.constant)), separated($, $.c_field), "end"),
+
+    c_field: ($) => {
+      const name = field("name", choice($.identifier, alias($._constant_segment, $.identifier)));
+
+      return seq(name, repeat(seq(",", name)), ":", field("type", $._bare_type));
+    },
+
+    type_def: ($) => seq("type", field("name", $.constant), "=", field("type", $._bare_type)),
+
+    global_var_def: ($) =>
+      seq(
+        field("name", $.global_var),
+        optional(seq("=", field("real_name", choice($.identifier, alias($._constant_segment, $.identifier))))),
+        ":",
+        field("type", $._bare_type),
+      ),
+
+    global_var: ($) => token(seq("$", ident_start, repeat(ident_part))),
+
+    out_argument: ($) => seq("out", choice($.identifier, $.instance_var)),
+
+    uninitialized: ($) => seq("uninitialized", $._bare_type),
+
+    // `->puts`, `->File.read(String)` and `->@queue.clear`.
+    proc_pointer: ($) =>
+      prec.right(
+        seq(
+          "->",
+          optional(seq(field("receiver", choice($.constant, $.identifier, $.instance_var, $.class_var, $.self)), ".")),
+          field("method", choice($.identifier, alias($.identifier_method_call, $.identifier))),
+          optional(
+            seq(token.immediate("("), optional(seq($._bare_type, repeat(seq(",", $._bare_type)), optional(","))), ")"),
+          ),
+        ),
+      ),
+
+    _bare_type_argument: ($) => prec.right(seq($._type)),
+
+    type_argument_list: ($) => seq(token.immediate("("), $._bare_type, ")"),
 
     // Wrap multiple expressions/statements into a single node, if necessary
     expressions: ($) => seq("(", $._statements, ")"),
@@ -354,6 +528,7 @@ module.exports = grammar({
         $.unless,
         $.conditional,
         $.case,
+        $.select,
         alias($.exhaustive_case, $.case),
         // TODO
         // macro interpolation
@@ -390,6 +565,15 @@ module.exports = grammar({
         $.sizeof,
         $.instance_sizeof,
         $.offsetof,
+        $.uninitialized,
+        $.proc_pointer,
+        $.macro_expression,
+        $.macro_var,
+        alias("union", $.identifier),
+        alias("out", $.identifier),
+        alias("uninitialized", $.identifier),
+        alias($.macro_identifier, $.identifier),
+        alias($.nilable_constant, $.nilable_type),
         // TODO
         // super
         // previous_def
@@ -456,7 +640,7 @@ module.exports = grammar({
       return choice(seq(sign, token.immediate(numeric_component)), token(numeric_component));
     },
 
-    char: ($) => seq("'", choice(token.immediate(/[^\\]/), $.char_escape_sequence), token.immediate("'")),
+    char: ($) => seq("'", choice(token.immediate(prec(1, /[^\\]/)), $.char_escape_sequence), token.immediate("'")),
 
     char_escape_sequence: ($) => {
       const char_unicode_escape = seq("u", choice(/[0-9a-fA-F]{4}/, /\{[0-9a-fA-F]{1,6}\}/));
@@ -500,7 +684,7 @@ module.exports = grammar({
       );
     },
 
-    interpolation: ($) => seq(token(prec(1, "#{")), $._expression, "}"),
+    interpolation: ($) => seq(token(prec(1, "#{")), $._statement, "}"),
 
     string_percent_literal: ($) =>
       seq(
@@ -548,7 +732,10 @@ module.exports = grammar({
     operator_symbol: ($) => token(seq(":", token.immediate(choice(...operator_tokens)))),
 
     unquoted_symbol: ($) =>
-      token(seq(":", token.immediate(seq(choice(ident_start, const_start), repeat(ident_part), optional(/[?!]/))))),
+      choice(
+        token(seq(":{{", /[^{}]*/, "}}", repeat(ident_part))),
+        token(seq(":", token.immediate(seq(choice(ident_start, const_start), repeat(ident_part), optional(/[?!=]/))))),
+      ),
 
     quoted_symbol: ($) =>
       seq(
@@ -613,6 +800,7 @@ module.exports = grammar({
             hex_escape,
             long_hex_escape,
             ctrl_escape,
+            /./,
           ),
         ),
       );
@@ -628,33 +816,37 @@ module.exports = grammar({
 
     array: ($) => {
       const of_type = field("of", seq("of", $._bare_type));
+      const element = choice($._expression, $.splat);
 
       return choice(
-        seq("[", $._expression, repeat(seq(",", $._expression)), optional(","), "]", optional(of_type)),
+        seq("[", element, repeat(seq(",", element)), optional(","), "]", optional(of_type)),
         seq("[", "]", of_type),
       );
     },
 
     hash: ($) => {
       const of_type = seq("of", field("of_key", $._bare_type), "=>", field("of_value", $._bare_type));
+      const entries = seq($.hash_entry, repeat(seq(",", $.hash_entry)), optional(","), "}");
 
       return choice(
-        seq(
-          alias($._start_of_hash_or_tuple, "{"),
-          $.hash_entry,
-          repeat(seq(",", $.hash_entry)),
-          optional(","),
-          "}",
-          optional(of_type),
-        ),
+        seq(alias($._start_of_hash_or_tuple, "{"), entries, optional(of_type)),
         seq(alias($._start_of_hash_or_tuple, "{"), "}", of_type),
+        seq($._literal_type, alias($._start_of_typed_literal, "{"), choice(entries, "}")),
       );
     },
+
+    _literal_type: ($) => field("type", choice($.constant, $.generic_instance_type)),
 
     hash_entry: ($) => seq($._expression, "=>", $._expression),
 
     tuple: ($) =>
-      seq(alias($._start_of_hash_or_tuple, "{"), $._expression, repeat(seq(",", $._expression)), optional(","), "}"),
+      seq(
+        choice(alias($._start_of_hash_or_tuple, "{"), seq($._literal_type, alias($._start_of_typed_literal, "{"))),
+        $._expression,
+        repeat(seq(",", $._expression)),
+        optional(","),
+        "}",
+      ),
 
     named_tuple: ($) =>
       seq(alias($._start_of_named_tuple, "{"), $.named_expr, repeat(seq(",", $.named_expr)), optional(","), "}"),
@@ -709,7 +901,7 @@ module.exports = grammar({
       seq(
         optional("private"),
         "module",
-        field("name", choice($.constant, $.generic_type)),
+        field("name", choice($.constant, $.generic_type, $.macro_expression)),
         seq(optional($._statements)),
         "end",
       ),
@@ -719,7 +911,7 @@ module.exports = grammar({
         optional("private"),
         optional("abstract"),
         "class",
-        field("name", choice($.constant, $.generic_type)),
+        field("name", choice($.constant, $.generic_type, $.macro_expression)),
         optional(seq("<", field("superclass", choice($.constant, $.generic_instance_type)))),
         seq(optional($._statements)),
         "end",
@@ -730,7 +922,7 @@ module.exports = grammar({
         optional("private"),
         optional("abstract"),
         "struct",
-        field("name", choice($.constant, $.generic_type)),
+        field("name", choice($.constant, $.generic_type, $.macro_expression)),
         optional(seq("<", field("superclass", choice($.constant, $.generic_instance_type)))),
         seq(optional($._statements)),
         "end",
@@ -738,8 +930,9 @@ module.exports = grammar({
 
     enum_def: ($) =>
       seq(
+        optional("private"),
         "enum",
-        field("name", alias($._constant_segment, $.constant)),
+        field("name", $.constant),
         optional(field("type", seq(/:\s/, $._bare_type))),
         // Technically not all statements are valid here, but this works fine
         optional($._statements),
@@ -748,27 +941,27 @@ module.exports = grammar({
 
     _operator_token: ($) => choice(...operator_tokens),
 
-    _base_method_def: ($) => {
-      const klass = field("class", seq(choice($.constant, $.self), "."));
+    _method_signature: ($) => {
+      const klass = field("class", seq(choice($.constant, $.self, $.macro_expression), "."));
       const name = field(
         "name",
-        choice($.identifier, alias($.identifier_method_call, $.identifier), alias($._operator_token, $.operator)),
+        choice(
+          $.identifier,
+          alias($.identifier_method_call, $.identifier),
+          alias($._operator_token, $.operator),
+          $.macro_expression,
+          alias($.macro_identifier, $.identifier),
+          alias("`", $.operator),
+          alias(token(seq(/&?/, choice("&+", "&-", "&*", "&"), "{{", /[^{}]*/, "}}")), $.operator),
+          // C functions bound by their own names: `LibC.GetLastError`.
+          alias($._constant_segment, $.identifier),
+        ),
       );
       const params = seq("(", field("params", optional($.param_list)), ")");
       const return_type = field("type", seq(/[ \t]:\s/, $._bare_type));
       const forall = field("forall", $.forall);
 
-      return prec.right(
-        seq(
-          "def",
-          optional(klass),
-          name,
-          optional(params),
-          optional(return_type),
-          optional(forall),
-          optional($._terminator),
-        ),
-      );
+      return prec.right(seq("def", optional(klass), name, optional(params), optional(return_type), optional(forall)));
     },
 
     method_def: ($) => {
@@ -776,7 +969,8 @@ module.exports = grammar({
 
       return seq(
         optional(visibility),
-        $._base_method_def,
+        $._method_signature,
+        optional($._terminator),
         optional($._statements),
         field("rescue", repeat($.rescue_block)),
         field("else", optional($.else)),
@@ -788,7 +982,7 @@ module.exports = grammar({
     abstract_method_def: ($) => {
       const visibility = choice("private", "protected");
 
-      return seq(optional(visibility), "abstract", $._base_method_def);
+      return seq(optional(visibility), "abstract", $._method_signature);
     },
 
     forall: ($) => {
@@ -823,9 +1017,11 @@ module.exports = grammar({
       return seq(repeat($.annotation), "*", optional(name), optional(type));
     },
 
+    double_splat_type: ($) => seq("**", $._bare_type),
+
     double_splat_param: ($) => {
       const name = field("name", choice($.identifier, $.instance_var, $.class_var));
-      const type = field("type", seq(/[ \t]:\s/, $._bare_type));
+      const type = field("type", seq(/[ \t]:\s/, choice($._bare_type, $.double_splat_type)));
 
       return seq(repeat($.annotation), "**", name, optional(type));
     },
@@ -837,11 +1033,14 @@ module.exports = grammar({
       return seq(repeat($.annotation), "&", optional(name), optional(type));
     },
 
-    return: ($) => seq("return", optional($._expression)),
+    return: ($) => seq("return", optional($._jump_values)),
 
-    next: ($) => seq("next", optional($._expression)),
+    next: ($) => seq("next", optional($._jump_values)),
 
-    break: ($) => seq("break", optional($._expression)),
+    break: ($) => seq("break", optional($._jump_values)),
+
+    // `return a, b` returns a tuple.
+    _jump_values: ($) => prec.right(seq($._expression, repeat(prec("comma", seq(",", $._expression))))),
 
     yield: ($) => {
       const with_expr = field("with", $._expression);
@@ -870,8 +1069,25 @@ module.exports = grammar({
     _constant_segment: ($) => token(seq(const_start, repeat(ident_part))),
 
     constant: ($) => {
-      return prec.right(seq(optional("::"), $._constant_segment, repeat(seq("::", $._constant_segment))));
+      return prec.right(
+        seq(
+          choice(
+            seq(optional("::"), $._constant_segment),
+            seq($.macro_expression, "::", $._constant_segment),
+            $._macro_constant,
+          ),
+          repeat(seq("::", choice($._constant_segment, $.macro_expression, $._macro_constant))),
+        ),
+      );
     },
+
+    // `Int{{n}}`
+    _macro_constant: ($) =>
+      token(seq(const_start, repeat(ident_part), repeat1(seq("{{", /[^{}]*/, "}}", repeat(ident_part))))),
+
+    // A fresh variable inside a macro: `%value{i}`.
+    macro_var: ($) =>
+      token(seq("%", ident_start, repeat(ident_part), optional(seq("{", /[^{}\n]*(\{\{[^{}]*\}\})?[^{}\n]*/, "}")))),
 
     pseudo_constant: ($) => choice("__LINE__", "__END_LINE__", "__FILE__", "__DIR__"),
 
@@ -880,9 +1096,13 @@ module.exports = grammar({
     identifier: ($) => token(seq(ident_start, repeat(ident_part))),
     identifier_method_call: ($) => token(seq(ident_start, repeat(ident_part), /[?!]/)),
 
-    instance_var: ($) => token(seq("@", ident_start, repeat(ident_part))),
+    instance_var: ($) =>
+      token(
+        seq("@", choice(ident_start, seq("{{", /[^{}]*/, "}}")), repeat(choice(ident_part, seq("{{", /[^{}]*/, "}}")))),
+      ),
 
-    class_var: ($) => token(seq("@@", ident_start, repeat(ident_part))),
+    class_var: ($) =>
+      token(seq("@@", ident_start, repeat(ident_part), repeat(seq("{{", /[^{}]*/, "}}", repeat(ident_part))))),
 
     self: ($) => "self",
 
@@ -972,6 +1192,7 @@ module.exports = grammar({
         $.self,
         $.typeof,
         $.static_array_type,
+        $.macro_expression,
       ),
 
     // _numeric_type represents an expression in the type grammar that resolves
@@ -1067,13 +1288,17 @@ module.exports = grammar({
       seq(
         choice(
           $._bare_type,
-          seq($._splattable_type, repeat1(seq(",", $._splattable_type))),
+          $.integer,
+          seq($._splattable_type, repeat1(seq(",", choice($._splattable_type, $.integer, $.sizeof)))),
           seq($.named_type, repeat(seq(",", $.named_type))),
         ),
         optional(","),
       ),
 
     underscore_type: ($) => "_",
+
+    nilable_constant: ($) =>
+      prec("atomic_type", seq(choice($.constant, $.generic_instance_type), alias($._nilable_suffix, "?"))),
 
     nilable_type: ($) => prec("atomic_type", seq($._type, "?")),
 
@@ -1086,7 +1311,15 @@ module.exports = grammar({
 
       const method = field(
         "method",
-        choice($.identifier, alias($.identifier_method_call, $.identifier), alias($._operator_token, $.operator)),
+        choice(
+          $.identifier,
+          alias($.identifier_method_call, $.identifier),
+          alias($._operator_token, $.operator),
+          $.instance_var,
+          alias($._constant_segment, $.identifier),
+          $.macro_expression,
+          alias($.macro_identifier, $.identifier),
+        ),
       );
 
       // In the case of something like
@@ -1117,7 +1350,16 @@ module.exports = grammar({
     // - arguments
     // - block arg
     call: ($) => {
-      const receiver_call = choice($._dot_call, field("method", alias($.identifier_method_call, $.identifier)));
+      // `::raise`
+      const global_method = seq(
+        "::",
+        field("method", choice($.identifier, alias($.identifier_method_call, $.identifier))),
+      );
+      const receiver_call = choice(
+        $._dot_call,
+        global_method,
+        field("method", alias($.identifier_method_call, $.identifier)),
+      );
       const ambiguous_call = field("method", $.identifier);
 
       const argument_list = field(
@@ -1136,7 +1378,15 @@ module.exports = grammar({
       const brace_block = field("block", alias($.brace_block, $.block));
       const do_end_block = field("block", alias($.do_end_block, $.block));
 
+      // Methods whose argument is a type: `x.as(Pointer(UInt8)*)`.
+      const type_method = field("method", alias(choice("as", "as?"), $.identifier));
+      const type_arguments = field(
+        "arguments",
+        choice(alias($.type_argument_list, $.argument_list), alias($._bare_type_argument, $.argument_list)),
+      );
+
       return choice(
+        prec("no_block_call", seq(field("receiver", $._expression), ".", type_method, type_arguments)),
         prec("no_block_call", seq(receiver_call, optional(argument_list))),
         prec("no_block_call", seq(ambiguous_call, argument_list)),
 
@@ -1152,7 +1402,15 @@ module.exports = grammar({
     },
 
     implicit_object_method_identifier: ($) =>
-      token(seq(".", repeat(/\s/), ident_start, repeat(ident_part), optional(/[?!]/))),
+      token(
+        seq(
+          ".",
+          repeat(/\s/),
+          choice(seq(ident_start, repeat(ident_part)), seq("{{", /[^{}]*/, "}}")),
+          // A setter takes its `=` along: `&.name = value`.
+          optional(choice(/[?!]/, /[ \t]+=[ \t]/)),
+        ),
+      ),
 
     implicit_object_method_operator: ($) => token(seq(".", repeat(/\s/), choice(...operator_tokens))),
 
@@ -1200,6 +1458,37 @@ module.exports = grammar({
       );
     },
 
+    // `&.value.wake`
+    _implicit_object_chain: ($) => {
+      const receiver = field("receiver", choice($.implicit_object_call, alias($._implicit_object_chain, $.call)));
+      const method = field(
+        "method",
+        choice($.identifier, alias($.identifier_method_call, $.identifier), alias($._operator_token, $.operator)),
+      );
+      const argument_list = field(
+        "arguments",
+        choice(
+          alias($.argument_list_with_parens, $.argument_list),
+          alias($.argument_list_no_parens, $.argument_list),
+          alias($.argument_list_with_parens_and_block, $.argument_list),
+          alias($.argument_list_no_parens_with_block, $.argument_list),
+        ),
+      );
+      const block = field("block", choice(alias($.brace_block, $.block), alias($.do_end_block, $.block)));
+
+      const index = seq(
+        field("receiver", choice($.implicit_object_call, alias($._implicit_object_chain, $.call))),
+        alias($._start_of_index_operator, "["),
+        field("arguments", alias($.bracket_argument_list, $.argument_list)),
+        choice("]", "]?"),
+      );
+
+      return choice(
+        prec.right("dot_operator", seq(receiver, ".", method, optional(argument_list), optional(block))),
+        index,
+      );
+    },
+
     implicit_object_tuple: ($) =>
       seq(
         alias($._start_of_hash_or_tuple, "{"),
@@ -1220,7 +1509,7 @@ module.exports = grammar({
 
     index_operator: ($) => {
       const receiver = field("receiver", $._expression);
-      const args = field("arguments", alias($.bracket_argument_list, $.argument_list));
+      const args = field("arguments", optional(alias($.bracket_argument_list, $.argument_list)));
 
       return prec("index_operator", seq(receiver, alias($._start_of_index_operator, "["), args, choice("]", "]?")));
     },
@@ -1336,6 +1625,8 @@ module.exports = grammar({
           alias($.identifier_method_call, $.identifier),
           $.string,
           alias($.string_percent_literal, $.string),
+          alias(choice("out", "uninitialized", "lib", "fun", "union", "macro"), $.identifier),
+          $.macro_expression,
         ),
       );
 
@@ -1343,7 +1634,7 @@ module.exports = grammar({
     },
 
     argument_list_no_parens: ($) => {
-      const args = choice($._expression, $.splat, $.double_splat, $.named_expr);
+      const args = choice($._expression, $.splat, $.double_splat, $.named_expr, $.out_argument);
 
       return prec.right(seq(optional($._start_of_parenless_args), args, repeat(prec("comma", seq(",", args)))));
     },
@@ -1361,7 +1652,7 @@ module.exports = grammar({
     },
 
     argument_list_with_parens: ($) => {
-      const args = choice($._expression, $.splat, $.double_splat, $.named_expr);
+      const args = choice($._expression, $.splat, $.double_splat, $.named_expr, $.out_argument);
 
       return prec.right(seq(token.immediate("("), optional(seq(args, repeat(seq(",", args)), optional(","))), ")"));
     },
@@ -1377,7 +1668,18 @@ module.exports = grammar({
     assign: ($) => {
       const lhs = field(
         "lhs",
-        choice($.identifier, $.instance_var, $.class_var, $.assign_call, alias($.index_operator, $.index_call)),
+        choice(
+          $.identifier,
+          $.instance_var,
+          $.class_var,
+          $.special_variable,
+          $.macro_expression,
+          $.macro_var,
+          alias(choice("out", "union"), $.identifier),
+          alias($.macro_identifier, $.identifier),
+          $.assign_call,
+          alias($.index_operator, $.index_call),
+        ),
       );
       const rhs = field("rhs", $._expression);
 
@@ -1415,7 +1717,15 @@ module.exports = grammar({
 
       const lhs = field(
         "lhs",
-        choice($.identifier, $.instance_var, $.class_var, $.assign_call, alias($.index_operator, $.index_call)),
+        choice(
+          $.identifier,
+          $.instance_var,
+          $.class_var,
+          alias("out", $.identifier),
+          alias($.macro_identifier, $.identifier),
+          $.assign_call,
+          alias($.index_operator, $.index_call),
+        ),
       );
       const rhs = field("rhs", $._expression);
 
@@ -1449,7 +1759,17 @@ module.exports = grammar({
     },
 
     type_declaration: ($) => {
-      const variable = field("var", choice($.identifier, $.instance_var, $.class_var));
+      const variable = field(
+        "var",
+        choice(
+          $.identifier,
+          $.instance_var,
+          $.class_var,
+          alias(choice("begin", "macro", "fun", "union", "uninitialized", "out", "lib"), $.identifier),
+          alias($._keyword_name, $.identifier),
+          alias($.macro_identifier, $.identifier),
+        ),
+      );
       const type = field("type", $._bare_type);
       const value = field("value", $._expression);
 
@@ -1501,7 +1821,10 @@ module.exports = grammar({
     block_argument: ($) => {
       return prec(
         "block_ampersand",
-        seq(alias($._block_ampersand, "&"), choice($._expression, $.implicit_object_call)),
+        seq(
+          alias($._block_ampersand, "&"),
+          choice($._expression, $.implicit_object_call, alias($._implicit_object_chain, $.call)),
+        ),
       );
     },
 
@@ -1599,16 +1922,28 @@ module.exports = grammar({
       return seq("when", cond, repeat(seq(",", cond)), choice("then", $._terminator), optional($._statements));
     },
 
+    select: ($) => seq("select", optional($._terminator), repeat1($.when), optional($.else), "end"),
+
     case: ($) => {
       const cond = field("cond", $._expression);
 
-      return seq("case", cond, repeat($.when), optional($.else), "end");
+      return seq("case", optional(cond), optional($._terminator), repeat($.when), optional($.else), "end");
     },
 
     in: ($) => {
       const cond = field(
         "cond",
-        choice($.generic_instance_type, $.constant, $.true, $.false, $.nil, $.implicit_object_call),
+        choice(
+          $.generic_instance_type,
+          $.constant,
+          $.true,
+          $.false,
+          $.nil,
+          $.implicit_object_call,
+          $.macro_expression,
+          $.tuple,
+          alias($.implicit_object_tuple, $.tuple),
+        ),
       );
 
       return seq("in", cond, repeat(seq(",", cond)), choice("then", $._terminator), optional($._statements));
@@ -1617,7 +1952,12 @@ module.exports = grammar({
     exhaustive_case: ($) => {
       const cond = field("cond", $._expression);
 
-      return seq("case", cond, repeat1($.in), "end");
+      return seq("case", cond, optional($._terminator), repeat1($.in), "end");
     },
   },
 });
+
+// Members of a `lib` body or a C struct, each ended by a line break or `;`.
+function separated($, member) {
+  return seq(repeat(choice(seq(member, $._terminator), $._terminator)), optional(member));
+}

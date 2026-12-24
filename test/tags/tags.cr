@@ -44,3 +44,21 @@ def feed(animal)
   animal.speak
 #        ^ reference.call
 end
+
+macro define_reader(name)
+#     ^ definition.macro
+end
+
+lib LibDemo
+#   ^ definition.module
+  type Session = Void*
+#      ^ definition.type
+
+  union Value
+#       ^ definition.class
+    number : Int64
+  end
+
+  fun open(path : UInt8*)
+#     ^ definition.function
+end
