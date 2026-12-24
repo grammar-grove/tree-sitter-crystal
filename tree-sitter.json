@@ -6,11 +6,12 @@
       "scope": "source.crystal",
       "path": ".",
       "file-types": ["cr"],
+      "tags": "queries/tags.scm",
       "injection-regex": "crystal"
     }
   ],
   "metadata": {
-    "version": "0.0.3",
+    "version": "0.1.0",
     "license": "MIT",
     "description": "Crystal grammar for tree-sitter",
     "authors": [
