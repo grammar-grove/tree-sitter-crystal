@@ -1197,7 +1197,7 @@ module.exports = grammar({
 
     // _numeric_type represents an expression in the type grammar that resolves
     // to a number. Mostly used for StaticArrays, e.g. UInt8[sizeof(String)].
-    _numeric_type: ($) => choice($.integer, $.constant, $.sizeof, $.instance_sizeof, $.offsetof),
+    _numeric_type: ($) => choice($.integer, $.constant, $.sizeof, $.instance_sizeof, $.offsetof, $.macro_expression),
 
     class_type: ($) => prec("atomic_type", seq($._type, ".", "class")),
 
@@ -1304,7 +1304,9 @@ module.exports = grammar({
 
     pointer_type: ($) => prec("atomic_type", seq($._type, "*")),
 
-    static_array_type: ($) => prec("atomic_type", seq($._type, "[", $._numeric_type, "]")),
+    // Right after a type the scanner reads `[` as the start of an index, as in `x : Int32[2]`.
+    static_array_type: ($) =>
+      prec("atomic_type", seq($._type, choice("[", alias($._start_of_index_operator, "[")), $._numeric_type, "]")),
 
     _dot_call: ($) => {
       const receiver = field("receiver", $._expression);
@@ -1351,6 +1353,8 @@ module.exports = grammar({
     // - block arg
     call: ($) => {
       // `::raise`
+      // `union` is a keyword only inside `lib`, so it names methods elsewhere.
+      const name = choice($.identifier, alias("union", $.identifier));
       const global_method = seq(
         "::",
         field("method", choice($.identifier, alias($.identifier_method_call, $.identifier))),
@@ -1360,7 +1364,7 @@ module.exports = grammar({
         global_method,
         field("method", alias($.identifier_method_call, $.identifier)),
       );
-      const ambiguous_call = field("method", $.identifier);
+      const ambiguous_call = field("method", name);
 
       const argument_list = field(
         "arguments",

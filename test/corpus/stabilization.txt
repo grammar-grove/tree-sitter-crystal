@@ -184,11 +184,10 @@ size = sizeof(UInt8*) &* count
         (instance_var))))
   (assign
     (identifier)
-    (index_call
-      (uninitialized
-        (constant))
-      (argument_list
-        (integer))))
+    (uninitialized
+          (static_array_type
+            (constant)
+            (integer))))
   (assign
     (identifier)
     (op_call
@@ -497,3 +496,82 @@ source.sub(/\{%\s*end/, "")
         (regex_escape_sequence))
       (string)))
   (comment))
+
+================================================================================
+union as a method name without parentheses
+================================================================================
+union other
+union(a)
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (identifier)))
+  (call
+    (identifier)
+    (argument_list
+      (identifier))))
+
+================================================================================
+pointer to a static array in a declaration
+================================================================================
+value : Int32[2]*
+property value : UInt8[16]
+--------------------------------------------------------------------------------
+
+(source_file
+  (type_declaration
+    (identifier)
+    (pointer_type
+      (static_array_type
+        (constant)
+        (integer))))
+  (call
+    (identifier)
+    (argument_list
+      (type_declaration
+        (identifier)
+        (static_array_type
+          (constant)
+          (integer))))))
+
+================================================================================
+typed literal with a space before the brace
+================================================================================
+foo headers: Headers {"a" => "b"}
+x = Set {1, 2}
+--------------------------------------------------------------------------------
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (named_expr
+        (identifier)
+        (hash
+          (constant)
+          (hash_entry
+            (string)
+            (string))))))
+  (assign
+    (identifier)
+    (tuple
+      (constant)
+      (integer)
+      (integer))))
+
+================================================================================
+static array sized by a macro expression
+================================================================================
+buffer = uninitialized UInt8[{{ n }}]
+--------------------------------------------------------------------------------
+
+(source_file
+  (assign
+    (identifier)
+    (uninitialized
+      (static_array_type
+        (constant)
+        (macro_expression)))))

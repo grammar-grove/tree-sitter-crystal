@@ -26,12 +26,6 @@ The grammar reads a source file as written, without expanding macros, so these l
   or element list, or part of a number (`1_{{suffix.id}}`).
 - Escaped macro tags (`\{% %}`) spread over several lines.
 
-Also not parsed:
-
-- `union` used as the name of a method called without parentheses.
-- A pointer to a static array in an expression or macro argument, such as `value : Int32[2]*`.
-- A typed hash literal with a space before the brace passed as a named argument (`headers: Headers {"a" => "b"}`).
-
 The body of a `macro` is a template and is one `macro_body` token.
 
 ## Develop

@@ -1408,6 +1408,12 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                 return false;
             }
 
+            // `Headers {"a" => "b"}`: a type takes no block, so a spaced brace after one opens its literal.
+            if (valid_symbols[START_OF_TYPED_LITERAL] && !valid_symbols[ERROR_RECOVERY]) {
+                lexer->result_symbol = START_OF_TYPED_LITERAL;
+                return true;
+            }
+
             // We expect these symbols to always be valid or not valid together
             assert(valid_symbols[START_OF_HASH_OR_TUPLE] == valid_symbols[START_OF_NAMED_TUPLE]);
             assert(valid_symbols[START_OF_TUPLE_TYPE] == valid_symbols[START_OF_NAMED_TUPLE_TYPE]);
