@@ -11436,7 +11436,7 @@
                 "type": "ALIAS",
                 "content": {
                   "type": "SYMBOL",
-                  "name": "_keyword_name"
+                  "name": "_keyword_label"
                 },
                 "named": true,
                 "value": "identifier"
@@ -14776,6 +14776,10 @@
     {
       "type": "SYMBOL",
       "name": "_setter_equals"
+    },
+    {
+      "type": "SYMBOL",
+      "name": "_keyword_label"
     },
     {
       "type": "SYMBOL",

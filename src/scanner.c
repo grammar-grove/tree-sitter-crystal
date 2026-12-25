@@ -104,6 +104,7 @@ enum Token {
     NILABLE_SUFFIX,
     KEYWORD_NAME,
     SETTER_EQUALS,
+    KEYWORD_LABEL,
 
     // Only used when error recovery mode is active
     ERROR_RECOVERY,
@@ -1426,9 +1427,10 @@ static bool scan_word(TSLexer *lexer, const bool *valid_symbols) {
     }
 
     lexer->mark_end(lexer);
-    if (valid_symbols[KEYWORD_NAME] && !valid_symbols[ERROR_RECOVERY] && is_keyword_label(word)) {
+    if ((valid_symbols[KEYWORD_NAME] || valid_symbols[KEYWORD_LABEL]) && !valid_symbols[ERROR_RECOVERY] &&
+        is_keyword_label(word)) {
         // `end : Int32` and `select : Bool` declare a variable. A ternary reads other words the same way.
-        bool may_be_spaced = is_reserved_word(word);
+        bool may_be_spaced = valid_symbols[KEYWORD_NAME] && is_reserved_word(word);
         bool spaced = false;
         while (may_be_spaced && lexer->lookahead == ' ') {
             spaced = true;
@@ -1436,11 +1438,15 @@ static bool scan_word(TSLexer *lexer, const bool *valid_symbols) {
         }
         if (lexer->lookahead == ':') {
             lex_advance(lexer);
-            if (spaced ? lexer->lookahead == ' ' : lexer->lookahead != ':') {
+            // `if ::Path` is not a label. The keyword's token already ends at `mark_end`.
+            if (spaced && lexer->lookahead == ' ') {
                 lexer->result_symbol = KEYWORD_NAME;
                 return true;
             }
-            // `if ::Path`: not a label. The keyword's token already ends at `mark_end`.
+            if (!spaced && valid_symbols[KEYWORD_LABEL] && lexer->lookahead != ':') {
+                lexer->result_symbol = KEYWORD_LABEL;
+                return true;
+            }
         }
     }
 
@@ -2397,7 +2403,8 @@ bool tree_sitter_crystal_external_scanner_scan(void *payload, TSLexer *lexer, co
     LOG_SYMBOL(START_OF_TYPED_LITERAL);
     LOG_SYMBOL(NILABLE_SUFFIX);
     LOG_SYMBOL(KEYWORD_NAME);
-        LOG_SYMBOL(SETTER_EQUALS);
+    LOG_SYMBOL(SETTER_EQUALS);
+    LOG_SYMBOL(KEYWORD_LABEL);
     LOG_SYMBOL(ERROR_RECOVERY);
 
     bool result = inner_scan(payload, lexer, valid_symbols);

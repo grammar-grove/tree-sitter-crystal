@@ -132,6 +132,9 @@ module.exports = grammar({
     $._keyword_name,
     // The `=` of `&.name=(value)`: directly after the name and before `(`.
     $._setter_equals,
+    // A keyword naming an argument, as in `if: true`. Apart from `_keyword_name`, which is also valid where a
+    // ternary branch starts.
+    $._keyword_label,
 
     // This symbol is not used in the grammar. It signals to the scanner when
     // error recovery mode is active.
@@ -1672,7 +1675,7 @@ module.exports = grammar({
           $.string,
           alias($.string_percent_literal, $.string),
           alias(choice("out", "uninitialized", "lib", "fun", "union", "macro"), $.identifier),
-          alias($._keyword_name, $.identifier),
+          alias($._keyword_label, $.identifier),
           $.macro_expression,
           alias($.macro_identifier, $.identifier),
         ),

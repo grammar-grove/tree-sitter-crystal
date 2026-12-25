@@ -347,3 +347,24 @@ end
         (identifier)
         (constant)
         (identifier)))))
+
+================================================================================
+keyword literals before a ternary colon
+================================================================================
+a ? true: false
+b(c ? nil: self)
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (conditional
+    (identifier)
+    (true)
+    (false))
+  (call
+    (identifier)
+    (argument_list
+      (conditional
+        (identifier)
+        (nil)
+        (self)))))
