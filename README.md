@@ -18,13 +18,21 @@ pins it by commit. Versions are GitHub tags and releases; it is not published to
 
 ## Known limitations
 
-The grammar reads a source file as written, without expanding macros, so these leave an `ERROR` node:
+The grammar reads a source file as written, without expanding macros. A `{% %}` tag is skipped wherever it stands and a
+`{{ }}` expression is read as a value or a name, so these leave an `ERROR` node:
 
-- `{% %}` tags that split or replace part of a construct: two alternative `def` headers closed by one `end`, a macro
-  `if` with a different constant or value in each branch inside parentheses, or branches of bare list elements.
-- Macro expressions standing for syntax rather than a name or a value: an operator (`a {{op}} b`), a whole parameter
-  or element list, or part of a number (`1_{{suffix.id}}`).
+- `{% %}` tags that give alternatives for one part of a construct: a different value per branch after `=`, `(` or an
+  operator, two `def` headers closed by one `end`, or branches of bare list elements. The branches are read one after
+  the other; representing them would need the macro language as part of the tree.
+- Macro expressions standing for syntax: an operator (`a {{ op }} b`), several parameters or elements at once, or the
+  first argument of a call without parentheses (`{{ name.id }} a, b`).
 - Escaped macro tags (`\{% %}`) spread over several lines.
+
+Outside macros:
+
+- A comma that ends a line after the arguments of a call without parentheses, inside a tuple or hash
+  (`{a, b.read Int32,` then `}`), is read as continuing the arguments.
+- `return {a, b}` after `||`, where the brace is read as a block. Write `return({a, b})`.
 
 The body of a `macro` is a template and is one `macro_body` token.
 

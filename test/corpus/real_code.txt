@@ -1,0 +1,349 @@
+=================
+a comment before the first entry of a literal
+=================
+
+x = {
+  # c
+  a: {b: 1},
+}
+y = {
+  # c
+  1,
+}
+
+---
+
+(source_file
+  (assign
+    (identifier)
+    (named_tuple
+      (comment)
+      (named_expr
+        (identifier)
+        (named_tuple
+          (named_expr
+            (identifier)
+            (integer))))))
+  (assign
+    (identifier)
+    (tuple
+      (comment)
+      (integer))))
+
+=================
+a macro key after a macro tag
+=================
+
+x = {
+  {% for k in t %}
+  {{ k }}: 1,
+  {% end %}
+}
+
+---
+
+(source_file
+  (assign
+    (identifier)
+    (named_tuple
+      (macro_control)
+      (named_expr
+        (macro_expression)
+        (integer))
+      (macro_control))))
+
+=================
+keywords as argument labels
+=================
+
+foo a, with: b
+series(begin: 0, if: true, unless: false, rescue: 1, self: 2)
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (identifier)
+      (named_expr
+        (identifier)
+        (identifier))))
+  (call
+    (identifier)
+    (argument_list
+      (named_expr
+        (identifier)
+        (integer))
+      (named_expr
+        (identifier)
+        (true))
+      (named_expr
+        (identifier)
+        (false))
+      (named_expr
+        (identifier)
+        (integer))
+      (named_expr
+        (identifier)
+        (integer)))))
+
+=================
+a regex that starts with an equals sign
+=================
+
+x =~ /={80}/
+a.gsub(/=s\d+/, "x")
+b /= 2
+
+---
+
+(source_file
+  (op_call
+    (identifier)
+    (operator)
+    (regex))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (regex
+        (regex_escape_sequence))
+      (string)))
+  (op_assign
+    (identifier)
+    (integer)))
+
+=================
+setter definitions
+=================
+
+def a=(v : Int32) : Nil
+end
+
+abstract def self.b=(@b)
+
+---
+
+(source_file
+  (method_def
+    (identifier)
+    (param_list
+      (param
+        (identifier)
+        (constant)))
+    (constant))
+  (abstract_method_def
+    (self)
+    (identifier)
+    (param_list
+      (param
+        (instance_var)))))
+
+=================
+setters in short blocks
+=================
+
+a.each(&.prev=(node))
+f &.response.status=(401)
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (block_argument
+        (implicit_object_call
+          (identifier)
+          (argument_list
+            (identifier))))))
+  (call
+    (identifier)
+    (argument_list
+      (block_argument
+        (call
+          (implicit_object_call
+            (identifier))
+          (identifier)
+          (argument_list
+            (integer)))))))
+
+=================
+keyword and macro declarations
+=================
+
+getter? select : Bool = true
+getter def : Def
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (type_declaration
+        (identifier)
+        (constant)
+        (true))))
+  (call
+    (identifier)
+    (argument_list
+      (type_declaration
+        (identifier)
+        (constant)))))
+
+=================
+nilable types before a brace or an operator
+=================
+
+{Int64?, Int64?}
+x.is_a? Foo? && y
+
+---
+
+(source_file
+  (tuple
+    (nilable_type
+      (constant))
+    (nilable_type
+      (constant)))
+  (call
+    (identifier)
+    (identifier)
+    (argument_list
+      (and
+        (nilable_type
+          (constant))
+        (identifier)))))
+
+=================
+nested block parameters
+=================
+
+a.each { |(_, (v, *w))| v }
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (identifier)
+    (block
+      (param_list
+        (param
+          (identifier))
+        (param
+          (identifier))
+        (splat_param
+          (identifier)))
+      (identifier))))
+
+=================
+macro names in definitions and calls
+=================
+
+macro {{ verb.id }}(path, *args)
+end
+
+{{ x.id }}(self)
+uri_{{ m.id }}(a, b)
+::{{ t.id }}.run
+
+---
+
+(source_file
+  (macro_def
+    (macro_expression)
+    (param_list
+      (param
+        (identifier))
+      (splat_param
+        (identifier))))
+  (call
+    (identifier)
+    (argument_list
+      (self)))
+  (call
+    (identifier)
+    (argument_list
+      (identifier)
+      (identifier)))
+  (call
+    (call
+      (identifier))
+    (identifier)))
+
+=================
+macro names in parameters and assignments
+=================
+
+def f({{ o.splat(", ") }}*, node)
+end
+
+def g({{ a }}, b)
+end
+
+{{ a }}, b = c
+config.{{ s.id }} = 0
+
+---
+
+(source_file
+  (method_def
+    (identifier)
+    (param_list
+      (splat_param
+        (macro_expression))
+      (param
+        (identifier))))
+  (method_def
+    (identifier)
+    (param_list
+      (param
+        (macro_expression))
+      (param
+        (identifier))))
+  (multi_assign
+    (macro_expression)
+    (identifier)
+    (identifier))
+  (assign
+    (assign_call
+      (identifier)
+      (identifier))
+    (integer)))
+
+=================
+a macro suffix on a number
+=================
+
+f(1_{{ suffix.id }})
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (integer))))
+
+=================
+a definition as an argument
+=================
+
+memoize def body : String
+  x
+end
+
+---
+
+(source_file
+  (call
+    (identifier)
+    (argument_list
+      (method_def
+        (identifier)
+        (constant)
+        (identifier)))))

@@ -3131,6 +3131,10 @@
           {
             "type": "instance_var",
             "named": true
+          },
+          {
+            "type": "macro_expression",
+            "named": true
           }
         ]
       },
@@ -6536,6 +6540,10 @@
           },
           {
             "type": "instance_var",
+            "named": true
+          },
+          {
+            "type": "macro_expression",
             "named": true
           }
         ]
@@ -11298,6 +11306,10 @@
             "named": true
           },
           {
+            "type": "macro_expression",
+            "named": true
+          },
+          {
             "type": "operator",
             "named": true
           }
@@ -14774,6 +14786,14 @@
             "named": true
           },
           {
+            "type": "macro_expression",
+            "named": true
+          },
+          {
+            "type": "macro_var",
+            "named": true
+          },
+          {
             "type": "splat",
             "named": true
           }
@@ -18082,6 +18102,10 @@
           {
             "type": "instance_var",
             "named": true
+          },
+          {
+            "type": "macro_expression",
+            "named": true
           }
         ]
       },
@@ -20889,6 +20913,10 @@
           {
             "type": "instance_var",
             "named": true
+          },
+          {
+            "type": "macro_expression",
+            "named": true
           }
         ]
       },
@@ -20973,6 +21001,10 @@
       "types": [
         {
           "type": "annotation",
+          "named": true
+        },
+        {
+          "type": "macro_expression",
           "named": true
         }
       ]

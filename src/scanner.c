@@ -103,6 +103,7 @@ enum Token {
     START_OF_TYPED_LITERAL,
     NILABLE_SUFFIX,
     KEYWORD_NAME,
+    SETTER_EQUALS,
 
     // Only used when error recovery mode is active
     ERROR_RECOVERY,
@@ -929,6 +930,56 @@ static LookaheadResult lookahead_start_of_named_tuple_entry(TSLexer *lexer, bool
     return LOOKAHEAD_UNKNOWN;
 }
 
+static void skip_comments_and_space(State *state, TSLexer *lexer) {
+    skip_space_and_newline(state, lexer);
+    while (lexer->lookahead == '#') {
+        while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
+            lex_advance(lexer);
+        }
+        skip_space_and_newline(state, lexer);
+    }
+}
+
+// Consumes input up to and including the first `end` followed by `}`.
+static void consume_macro_until(TSLexer *lexer, int32_t end) {
+    int32_t previous = 0;
+    // Bounded, so that many unclosed tags stay linear.
+    for (unsigned i = 0; i < 1024 && !lexer->eof(lexer); i++) {
+        int32_t c = lexer->lookahead;
+        lex_advance(lexer);
+        if (previous == end && c == '}') {
+            return;
+        }
+        previous = c;
+    }
+}
+
+// The first entry of a `{` literal, past comments and `{% %}` tags: whether it is named. A `{{ }}` name counts.
+static LookaheadResult lookahead_first_entry(State *state, TSLexer *lexer) {
+    for (;;) {
+        skip_comments_and_space(state, lexer);
+        if (lexer->lookahead != '{') {
+            return lookahead_start_of_named_tuple_entry(lexer, false);
+        }
+        lex_advance(lexer);
+        if (lexer->lookahead == '%') {
+            lex_advance(lexer);
+            consume_macro_until(lexer, '%');
+            continue;
+        }
+        if (lexer->lookahead != '{') {
+            return LOOKAHEAD_UNKNOWN;
+        }
+        lex_advance(lexer);
+        consume_macro_until(lexer, '}');
+        if (lexer->lookahead == ':') {
+            lex_advance(lexer);
+            return lexer->lookahead == ':' ? LOOKAHEAD_UNKNOWN : LOOKAHEAD_NAMED_TUPLE;
+        }
+        return lookahead_start_of_named_tuple_entry(lexer, true);
+    }
+}
+
 // Check to see if the next token is part of the type grammar or not. Based on
 // https://github.com/crystal-lang/crystal/blob/cd2b7d6490301e092cecc22dfbc91d0f9553ba20/src/compiler/crystal/syntax/parser.cr#L5195
 // As the compiler code notes, these conditions are not completely accurate in determining what
@@ -944,7 +995,7 @@ static LookaheadResult lookahead_start_of_type(State *state, TSLexer *lexer) {
 
     while (lexer->lookahead == '{' || lexer->lookahead == '(') {
         lex_advance(lexer);
-        skip_space_and_newline(state, lexer);
+        skip_comments_and_space(state, lexer);
     }
 
     // Check for identifier
@@ -1306,6 +1357,108 @@ static bool scan_macro_body(State *state, TSLexer *lexer) {
     return false;
 }
 
+// Words that name a named argument when a `:` follows, as in `if: true`.
+static const char *const KEYWORD_LABELS[] = {
+    "abstract", "alias", "annotation", "as", "begin", "break", "case", "class", "def", "do", "else", "elsif", "end",
+    "ensure", "enum", "extend", "false", "for", "fun", "if", "in", "include", "lib", "macro", "module", "next", "nil",
+    "of", "out", "private", "protected", "require", "rescue", "return", "select", "self", "sizeof", "struct", "then",
+    "true", "type", "typeof", "uninitialized", "union", "unless", "until", "when", "while", "with", "yield",
+};
+
+static bool is_keyword_label(const char *word) {
+    for (size_t i = 0; i < sizeof(KEYWORD_LABELS) / sizeof(KEYWORD_LABELS[0]); i++) {
+        if (!strcmp(word, KEYWORD_LABELS[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Labels that cannot name a value, so ` : ` after one is never the colon of a ternary.
+static bool is_reserved_word(const char *word) {
+    static const char *const reserved[] = {"begin", "case",   "class",  "def",   "do",      "else",    "elsif",
+                                           "end",   "ensure", "if",     "in",    "module",  "private", "require",
+                                           "rescue", "select", "struct", "then", "unless",  "until",   "when",
+                                           "while"};
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        if (!strcmp(word, reserved[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool scan_modifier(TSLexer *lexer, const bool *valid_symbols, Token regular, Token modifier) {
+    if (!valid_symbols[regular] && !valid_symbols[modifier]) {
+        return false;
+    }
+    // Where both are valid, after a call without parentheses or a `return`, the modifier takes precedence.
+    lexer->result_symbol = valid_symbols[modifier] ? modifier : regular;
+    return true;
+}
+
+// The keywords whose token depends on the parse state, and the keywords that name something.
+static bool scan_word(TSLexer *lexer, const bool *valid_symbols) {
+    if (lexer->lookahead < 'a' || lexer->lookahead > 'z') {
+        return false;
+    }
+
+    // `yield` ends a `with` expression without being consumed.
+    lexer->mark_end(lexer);
+
+    // The longest keyword is 13 characters; a longer word is none of them.
+    char word[16] = {0};
+    size_t length = 0;
+    while (is_ident_part(lexer->lookahead)) {
+        if (length < sizeof(word) - 1) {
+            word[length] = lexer->lookahead < 0x80 ? (char)lexer->lookahead : '_';
+        }
+        length++;
+        lex_advance(lexer);
+    }
+    if (length >= sizeof(word) || lexer->lookahead == '?' || lexer->lookahead == '!') {
+        return false;
+    }
+
+    if (valid_symbols[END_OF_WITH_EXPRESSSION] && !strcmp(word, "yield")) {
+        lexer->result_symbol = END_OF_WITH_EXPRESSSION;
+        return true;
+    }
+
+    lexer->mark_end(lexer);
+    if (valid_symbols[KEYWORD_NAME] && !valid_symbols[ERROR_RECOVERY] && is_keyword_label(word)) {
+        // `end : Int32` and `select : Bool` declare a variable. A ternary reads other words the same way.
+        bool may_be_spaced = is_reserved_word(word);
+        bool spaced = false;
+        while (may_be_spaced && lexer->lookahead == ' ') {
+            spaced = true;
+            lex_advance(lexer);
+        }
+        if (lexer->lookahead == ':') {
+            lex_advance(lexer);
+            if (spaced ? lexer->lookahead == ' ' : lexer->lookahead != ':') {
+                lexer->result_symbol = KEYWORD_NAME;
+                return true;
+            }
+            // `if ::Path`: not a label. The keyword's token already ends at `mark_end`.
+        }
+    }
+
+    if (!strcmp(word, "if")) {
+        return scan_modifier(lexer, valid_symbols, REGULAR_IF_KEYWORD, MODIFIER_IF_KEYWORD);
+    }
+    if (!strcmp(word, "unless")) {
+        return scan_modifier(lexer, valid_symbols, REGULAR_UNLESS_KEYWORD, MODIFIER_UNLESS_KEYWORD);
+    }
+    if (!strcmp(word, "rescue")) {
+        return scan_modifier(lexer, valid_symbols, REGULAR_RESCUE_KEYWORD, MODIFIER_RESCUE_KEYWORD);
+    }
+    if (!strcmp(word, "ensure")) {
+        return scan_modifier(lexer, valid_symbols, REGULAR_ENSURE_KEYWORD, MODIFIER_ENSURE_KEYWORD);
+    }
+    return false;
+}
+
 static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     State *state = (State *)payload;
     state->has_leading_whitespace = false;
@@ -1332,11 +1485,37 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
         return true;
     }
 
+    // Nothing has been skipped yet, so this `=` touches the name.
+    if (valid_symbols[SETTER_EQUALS] && !valid_symbols[ERROR_RECOVERY] && lexer->lookahead == '=') {
+        lex_advance(lexer);
+        if (lexer->lookahead != '(') {
+            return false;
+        }
+        lexer->result_symbol = SETTER_EQUALS;
+        return true;
+    }
+
     // A nilable type used as a value is followed by something that ends it.
     if (valid_symbols[NILABLE_SUFFIX] && !valid_symbols[ERROR_RECOVERY] && lexer->lookahead == '?') {
         lex_advance(lexer);
+        // `x.is_a? Foo? && y`: no ternary has `&&` or `||` for its first branch.
+        if (lexer->lookahead == ' ') {
+            lexer->mark_end(lexer);
+            while (lexer->lookahead == ' ') {
+                lex_advance(lexer);
+            }
+            int32_t first = lexer->lookahead;
+            if (first == '&' || first == '|') {
+                lex_advance(lexer);
+                if (lexer->lookahead == first) {
+                    lexer->result_symbol = NILABLE_SUFFIX;
+                    return true;
+                }
+            }
+            return false;
+        }
         int32_t next = lexer->lookahead;
-        if (next != '.' && next != ')' && next != ',' && next != ']' && next != '\n' && next != '\r' && !lexer->eof(lexer)) {
+        if (next != '.' && next != ')' && next != ',' && next != ']' && next != '}' && next != '\n' && next != '\r' && !lexer->eof(lexer)) {
             return false;
         }
         lexer->result_symbol = NILABLE_SUFFIX;
@@ -1520,9 +1699,7 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     }
 
                 } else if (BRACE_EXPR) {
-                    skip_space_and_newline(state, lexer);
-
-                    switch (lookahead_start_of_named_tuple_entry(lexer, false)) {
+                    switch (lookahead_first_entry(state, lexer)) {
                         case LOOKAHEAD_NAMED_TUPLE:
                             assert(valid_symbols[START_OF_NAMED_TUPLE]);
                             lexer->result_symbol = START_OF_NAMED_TUPLE;
@@ -1535,9 +1712,7 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                     }
 
                 } else if (BRACE_TYPE) {
-                    skip_space_and_newline(state, lexer);
-
-                    switch (lookahead_start_of_named_tuple_entry(lexer, false)) {
+                    switch (lookahead_first_entry(state, lexer)) {
                         case LOOKAHEAD_NAMED_TUPLE:
                             assert(valid_symbols[START_OF_NAMED_TUPLE_TYPE]);
                             lexer->result_symbol = START_OF_NAMED_TUPLE_TYPE;
@@ -1916,6 +2091,11 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                 lex_advance(lexer);
 
                 if (lexer->lookahead == '=') {
+                    // Where no `/=` can follow, `/=.../` is a regex.
+                    if (valid_symbols[REGEX_START] && !valid_symbols[BINARY_SLASH] && !valid_symbols[ERROR_RECOVERY]) {
+                        lexer->result_symbol = REGEX_START;
+                        return true;
+                    }
                     return false;
                 }
 
@@ -2145,182 +2325,8 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
                 return true;
             }
             break;
-        case 'e':
-            if (valid_symbols[REGULAR_ENSURE_KEYWORD] || valid_symbols[MODIFIER_ENSURE_KEYWORD] || valid_symbols[KEYWORD_NAME]) {
-                lex_advance(lexer);
-                if (lexer->lookahead != 'n') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead == 'd' && valid_symbols[KEYWORD_NAME] && !valid_symbols[ERROR_RECOVERY]) {
-                    lex_advance(lexer);
-                    lexer->mark_end(lexer);
-                    if (lexer->lookahead != ' ') { return false; }
-                    while (lexer->lookahead == ' ') { lex_advance(lexer); }
-                    if (lexer->lookahead != ':') { return false; }
-                    lex_advance(lexer);
-                    if (lexer->lookahead != ' ') { return false; }
-                    lexer->result_symbol = KEYWORD_NAME;
-                    return true;
-                }
-                if (!valid_symbols[REGULAR_ENSURE_KEYWORD] && !valid_symbols[MODIFIER_ENSURE_KEYWORD]) { return false; }
-                if (lexer->lookahead != 's') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'u') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'r') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'e') { return false; }
-
-                lex_advance(lexer);
-                if (next_char_is_identifier(lexer)) {
-                    // This is some other identifier, not 'ensure'
-                    return false;
-                }
-
-                if (valid_symbols[MODIFIER_ENSURE_KEYWORD] && !valid_symbols[REGULAR_ENSURE_KEYWORD]) {
-                    lexer->result_symbol = MODIFIER_ENSURE_KEYWORD;
-                    return true;
-                } else if (valid_symbols[REGULAR_ENSURE_KEYWORD] && !valid_symbols[MODIFIER_ENSURE_KEYWORD]) {
-                    lexer->result_symbol = REGULAR_ENSURE_KEYWORD;
-                    return true;
-                } else {
-                    // Both are valid
-                    assert(valid_symbols[MODIFIER_ENSURE_KEYWORD] && valid_symbols[REGULAR_ENSURE_KEYWORD]);
-
-                    // TODO: currently assuming that the modifier always takes
-                    // precedence here. Is that correct?
-                    lexer->result_symbol = MODIFIER_ENSURE_KEYWORD;
-                    return true;
-                }
-            }
-            break;
-        case 'i':
-            if (valid_symbols[REGULAR_IF_KEYWORD] || valid_symbols[MODIFIER_IF_KEYWORD]) {
-                lex_advance(lexer);
-                if (lexer->lookahead != 'f') {
-                    return false;
-                }
-
-                lex_advance(lexer);
-                if (next_char_is_identifier(lexer)) {
-                    // This is some other identifier, not 'if'
-                    return false;
-                }
-
-                if (valid_symbols[MODIFIER_IF_KEYWORD] && !valid_symbols[REGULAR_IF_KEYWORD]) {
-                    lexer->result_symbol = MODIFIER_IF_KEYWORD;
-                    return true;
-                } else if (valid_symbols[REGULAR_IF_KEYWORD] && !valid_symbols[MODIFIER_IF_KEYWORD]) {
-                    lexer->result_symbol = REGULAR_IF_KEYWORD;
-                    return true;
-                } else {
-                    // Both are valid
-                    assert(valid_symbols[MODIFIER_IF_KEYWORD] && valid_symbols[REGULAR_IF_KEYWORD]);
-
-                    // This sort of ambiguity may happen after an identifier
-                    // without parentheses, or after a keyword like `return`
-                    // that takes an optional expression.
-                    lexer->result_symbol = MODIFIER_IF_KEYWORD;
-                    return true;
-                }
-            }
-            break;
-        case 'r':
-            if (valid_symbols[REGULAR_RESCUE_KEYWORD] || valid_symbols[MODIFIER_RESCUE_KEYWORD]) {
-                lex_advance(lexer);
-                if (lexer->lookahead != 'e') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 's') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'c') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'u') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'e') { return false; }
-
-                lex_advance(lexer);
-                if (next_char_is_identifier(lexer)) {
-                    // This is some other identifier, not 'rescue'
-                    return false;
-                }
-
-                if (valid_symbols[MODIFIER_RESCUE_KEYWORD] && !valid_symbols[REGULAR_RESCUE_KEYWORD]) {
-                    lexer->result_symbol = MODIFIER_RESCUE_KEYWORD;
-                    return true;
-                } else if (valid_symbols[REGULAR_RESCUE_KEYWORD] && !valid_symbols[MODIFIER_RESCUE_KEYWORD]) {
-                    lexer->result_symbol = REGULAR_RESCUE_KEYWORD;
-                    return true;
-                } else {
-                    // Both are valid
-                    assert(valid_symbols[MODIFIER_RESCUE_KEYWORD] && valid_symbols[REGULAR_RESCUE_KEYWORD]);
-
-                    // TODO: currently assuming that the modifier always takes
-                    // precedence here. Is that correct?
-                    lexer->result_symbol = MODIFIER_RESCUE_KEYWORD;
-                    return true;
-                }
-            }
-            break;
-        case 'u':
-            if (valid_symbols[REGULAR_UNLESS_KEYWORD] || valid_symbols[MODIFIER_UNLESS_KEYWORD]) {
-                lex_advance(lexer);
-                if (lexer->lookahead != 'n') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'l') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'e') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 's') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 's') { return false; }
-
-                lex_advance(lexer);
-                if (next_char_is_identifier(lexer)) {
-                    // This is some other identifier, not 'unless'
-                    return false;
-                }
-
-                if (valid_symbols[MODIFIER_UNLESS_KEYWORD] && !valid_symbols[REGULAR_UNLESS_KEYWORD]) {
-                    lexer->result_symbol = MODIFIER_UNLESS_KEYWORD;
-                    return true;
-                } else if (valid_symbols[REGULAR_UNLESS_KEYWORD] && !valid_symbols[MODIFIER_UNLESS_KEYWORD]) {
-                    lexer->result_symbol = REGULAR_UNLESS_KEYWORD;
-                    return true;
-                } else {
-                    // Both are valid
-                    assert(valid_symbols[MODIFIER_UNLESS_KEYWORD] && valid_symbols[REGULAR_UNLESS_KEYWORD]);
-
-                    // This sort of ambiguity may happen after an identifier
-                    // without parentheses, or after a keyword like `return`
-                    // that takes an optional expression.
-                    lexer->result_symbol = MODIFIER_UNLESS_KEYWORD;
-                    return true;
-                }
-            }
-            break;
-        case 'y':
-            if (valid_symbols[END_OF_WITH_EXPRESSSION]) {
-                // We don't want to consume the yield keyword
-                lexer->mark_end(lexer);
-
-                lex_advance(lexer);
-                if (lexer->lookahead != 'i') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'e') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'l') { return false; }
-                lex_advance(lexer);
-                if (lexer->lookahead != 'd') { return false; }
-
-                lex_advance(lexer);
-                if (next_char_is_identifier(lexer)) {
-                    // This is some other identifier, not 'yield'
-                    return false;
-                }
-
-                lexer->result_symbol = END_OF_WITH_EXPRESSSION;
-                return true;
-            }
-            break;
+        default:
+            return scan_word(lexer, valid_symbols);
     }
 
     return false;
@@ -2391,6 +2397,7 @@ bool tree_sitter_crystal_external_scanner_scan(void *payload, TSLexer *lexer, co
     LOG_SYMBOL(START_OF_TYPED_LITERAL);
     LOG_SYMBOL(NILABLE_SUFFIX);
     LOG_SYMBOL(KEYWORD_NAME);
+        LOG_SYMBOL(SETTER_EQUALS);
     LOG_SYMBOL(ERROR_RECOVERY);
 
     bool result = inner_scan(payload, lexer, valid_symbols);

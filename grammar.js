@@ -130,6 +130,8 @@ module.exports = grammar({
     $._nilable_suffix,
     // `end` naming something, as in `getter end : Int32`.
     $._keyword_name,
+    // The `=` of `&.name=(value)`: directly after the name and before `(`.
+    $._setter_equals,
 
     // This symbol is not used in the grammar. It signals to the scanner when
     // error recovery mode is active.
@@ -352,7 +354,14 @@ module.exports = grammar({
     macro_def: ($) => {
       const name = field(
         "name",
-        choice($.identifier, alias($.identifier_method_call, $.identifier), alias($._operator_token, $.operator)),
+        choice(
+          $.identifier,
+          alias($.identifier_method_call, $.identifier),
+          alias($._setter_name, $.identifier),
+          alias($._operator_token, $.operator),
+          $.macro_expression,
+          alias($.macro_identifier, $.identifier),
+        ),
       );
       const params = seq(token.immediate("("), field("params", optional($.param_list)), ")");
 
@@ -608,6 +617,8 @@ module.exports = grammar({
       const numeric_component = seq(
         choice(binary_literal, octal_literal, hex_literal, leading_zero_decimal, decimal),
         optional(type_suffix),
+        // `1_{{ suffix.id }}`: a macro writes the suffix.
+        optional(seq("{{", /[^{}]*/, "}}")),
       );
 
       const sign = choice(alias($.unary_minus, "-"), alias($.unary_plus, "+"));
@@ -948,6 +959,7 @@ module.exports = grammar({
         choice(
           $.identifier,
           alias($.identifier_method_call, $.identifier),
+          alias($._setter_name, $.identifier),
           alias($._operator_token, $.operator),
           $.macro_expression,
           alias($.macro_identifier, $.identifier),
@@ -1003,7 +1015,7 @@ module.exports = grammar({
 
     param: ($) => {
       const extern_name = field("extern_name", $.identifier);
-      const name = field("name", choice($.identifier, $.instance_var, $.class_var));
+      const name = field("name", $._param_name);
       const type = field("type", seq(/[ \t]:\s/, $._bare_type));
       const default_value = field("default", seq("=", $._expression));
 
@@ -1011,23 +1023,26 @@ module.exports = grammar({
     },
 
     splat_param: ($) => {
-      const name = field("name", choice($.identifier, $.instance_var, $.class_var));
+      const name = field("name", $._param_name);
       const type = field("type", seq(/[ \t]:\s/, $._bare_type));
 
-      return seq(repeat($.annotation), "*", optional(name), optional(type));
+      // `{{ args.splat(", ") }}*, node`: the macro writes parameters before a bare `*`.
+      return seq(repeat($.annotation), optional($.macro_expression), "*", optional(name), optional(type));
     },
+
+    _param_name: ($) => choice($.identifier, $.instance_var, $.class_var, $.macro_expression),
 
     double_splat_type: ($) => seq("**", $._bare_type),
 
     double_splat_param: ($) => {
-      const name = field("name", choice($.identifier, $.instance_var, $.class_var));
+      const name = field("name", $._param_name);
       const type = field("type", seq(/[ \t]:\s/, choice($._bare_type, $.double_splat_type)));
 
       return seq(repeat($.annotation), "**", name, optional(type));
     },
 
     block_param: ($) => {
-      const name = field("name", choice($.identifier, $.instance_var, $.class_var));
+      const name = field("name", $._param_name);
       const type = field("type", seq(/:\s/, $._bare_type));
 
       return seq(repeat($.annotation), "&", optional(name), optional(type));
@@ -1095,6 +1110,10 @@ module.exports = grammar({
 
     identifier: ($) => token(seq(ident_start, repeat(ident_part))),
     identifier_method_call: ($) => token(seq(ident_start, repeat(ident_part), /[?!]/)),
+
+    // `def name=(value)`: the `=` belongs to the name.
+    _setter_name: ($) =>
+      token(seq(ident_start, repeat(ident_part), repeat(seq("{{", /[^{}]*/, "}}", repeat(ident_part))), "=")),
 
     instance_var: ($) =>
       token(
@@ -1357,7 +1376,10 @@ module.exports = grammar({
       const name = choice($.identifier, alias("union", $.identifier));
       const global_method = seq(
         "::",
-        field("method", choice($.identifier, alias($.identifier_method_call, $.identifier))),
+        field(
+          "method",
+          choice($.identifier, alias($.identifier_method_call, $.identifier), alias($.macro_expression, $.identifier)),
+        ),
       );
       const receiver_call = choice(
         $._dot_call,
@@ -1389,7 +1411,17 @@ module.exports = grammar({
         choice(alias($.type_argument_list, $.argument_list), alias($._bare_type_argument, $.argument_list)),
       );
 
+      // `{{ name.id }}(value)` and `uri_{{ name.id }}(value)`.
+      const macro_method = field(
+        "method",
+        choice(alias($.macro_expression, $.identifier), alias($.macro_identifier, $.identifier)),
+      );
+      const macro_arguments = field("arguments", alias($.argument_list_with_parens, $.argument_list));
+
       return choice(
+        prec("no_block_call", seq(macro_method, macro_arguments)),
+        prec("brace_block_call", seq(macro_method, macro_arguments, brace_block)),
+        prec("do_end_block_call", seq(macro_method, macro_arguments, do_end_block)),
         prec("no_block_call", seq(field("receiver", $._expression), ".", type_method, type_arguments)),
         prec("no_block_call", seq(receiver_call, optional(argument_list))),
         prec("no_block_call", seq(ambiguous_call, argument_list)),
@@ -1452,8 +1484,11 @@ module.exports = grammar({
 
       const do_end_block = field("block", alias($.do_end_block, $.block));
 
+      const setter_arguments = field("arguments", alias($.argument_list_with_parens, $.argument_list));
+
       return choice(
         prec.right(seq(method_name, optional(argument_list))),
+        seq(method_name, alias($._setter_equals, "="), setter_arguments),
         seq(method_name, optional(argument_list), brace_block),
         seq(method_name, optional(argument_list), do_end_block),
         seq(method_name, argument_list_with_block),
@@ -1487,8 +1522,12 @@ module.exports = grammar({
         choice("]", "]?"),
       );
 
+      // `&.response.status_code=(401)`
+      const setter_arguments = field("arguments", alias($.argument_list_with_parens, $.argument_list));
+
       return choice(
         prec.right("dot_operator", seq(receiver, ".", method, optional(argument_list), optional(block))),
+        prec.right("dot_operator", seq(receiver, ".", method, alias($._setter_equals, "="), setter_arguments)),
         index,
       );
     },
@@ -1506,7 +1545,10 @@ module.exports = grammar({
     // A subset of method calls that can be the LHS of an assignment
     assign_call: ($) => {
       const receiver = field("receiver", $._expression);
-      const method_identifier = field("method", $.identifier);
+      const method_identifier = field(
+        "method",
+        choice($.identifier, alias($.macro_expression, $.identifier), alias($.macro_identifier, $.identifier)),
+      );
 
       return prec("dot_operator", seq(receiver, ".", method_identifier));
     },
@@ -1630,7 +1672,9 @@ module.exports = grammar({
           $.string,
           alias($.string_percent_literal, $.string),
           alias(choice("out", "uninitialized", "lib", "fun", "union", "macro"), $.identifier),
+          alias($._keyword_name, $.identifier),
           $.macro_expression,
+          alias($.macro_identifier, $.identifier),
         ),
       );
 
@@ -1638,7 +1682,8 @@ module.exports = grammar({
     },
 
     argument_list_no_parens: ($) => {
-      const args = choice($._expression, $.splat, $.double_splat, $.named_expr, $.out_argument);
+      // `memoize def name : String ... end`
+      const args = choice($._expression, $.splat, $.double_splat, $.named_expr, $.out_argument, $.method_def);
 
       return prec.right(seq(optional($._start_of_parenless_args), args, repeat(prec("comma", seq(",", args)))));
     },
@@ -1746,6 +1791,9 @@ module.exports = grammar({
         $.class_var,
         $.assign_call,
         alias($.index_operator, $.index_call),
+        $.macro_expression,
+        $.macro_var,
+        alias($.macro_identifier, $.identifier),
       );
       const lhs_splat = field("lhs", alias($.lhs_splat, $.splat));
       const lhs = field("lhs", choice(lhs_basic, alias($.lhs_splat, $.splat)));
@@ -1787,7 +1835,11 @@ module.exports = grammar({
     block_body_splat_param: ($) => seq("*", field("name", $.identifier)),
 
     _block_body_nested_param: ($) => {
-      const param = alias($.block_body_param, $.param);
+      const param = choice(
+        alias($.block_body_param, $.param),
+        alias($.block_body_splat_param, $.splat_param),
+        $._block_body_nested_param,
+      );
 
       return seq("(", param, repeat(seq(",", param)), optional(","), ")");
     },
