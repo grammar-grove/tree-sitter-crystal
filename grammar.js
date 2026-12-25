@@ -136,6 +136,10 @@ module.exports = grammar({
     // ternary branch starts.
     $._keyword_label,
 
+    // A comma with only a closing bracket after it. It ends the arguments of a call without
+    // parentheses, which would otherwise read on.
+    $._closing_comma,
+
     // This symbol is not used in the grammar. It signals to the scanner when
     // error recovery mode is active.
     $._error_recovery,
@@ -325,8 +329,9 @@ module.exports = grammar({
       token(
         choice(
           seq("{%", /([^%"]|"([^"\\]|\\[\s\S])*"|%+[^%}"])*/, /%+\}/),
-          // An escaped tag stays on its line, so that `/\{%\s*end/` in a regex is left alone.
-          /\\\{%([^%\n]|%+[^%}\n])*%+\}/,
+          // An escaped tag goes on to the next line only where its own line is plainly unfinished, so
+          // that `/\{%\s*end/` in a regex is left alone.
+          /\\\{%(\r?\n)?([^%\n]|[,(\[|&\\][ \t]*\r?\n|%+[^%}\n])*%+\}/,
         ),
       ),
 
@@ -833,14 +838,16 @@ module.exports = grammar({
       const element = choice($._expression, $.splat);
 
       return choice(
-        seq("[", element, repeat(seq(",", element)), optional(","), "]", optional(of_type)),
+        seq("[", element, repeat(seq(",", element)), optional($._trailing_comma), "]", optional(of_type)),
         seq("[", "]", of_type),
       );
     },
 
     hash: ($) => {
       const of_type = seq("of", field("of_key", $._bare_type), "=>", field("of_value", $._bare_type));
-      const entries = seq($.hash_entry, repeat(seq(",", $.hash_entry)), optional(","), "}");
+      // A macro may stand for several entries at once: `{a => 1, {{ **rest }}}`.
+      const more = choice($.hash_entry, $.macro_expression);
+      const entries = seq($.hash_entry, repeat(seq(",", more)), optional($._trailing_comma), "}");
 
       return choice(
         seq(alias($._start_of_hash_or_tuple, "{"), entries, optional(of_type)),
@@ -851,6 +858,8 @@ module.exports = grammar({
 
     _literal_type: ($) => field("type", choice($.constant, $.generic_instance_type)),
 
+    _trailing_comma: ($) => choice(",", alias($._closing_comma, ",")),
+
     hash_entry: ($) => seq($._expression, "=>", $._expression),
 
     tuple: ($) =>
@@ -858,12 +867,18 @@ module.exports = grammar({
         choice(alias($._start_of_hash_or_tuple, "{"), seq($._literal_type, alias($._start_of_typed_literal, "{"))),
         $._expression,
         repeat(seq(",", $._expression)),
-        optional(","),
+        optional($._trailing_comma),
         "}",
       ),
 
     named_tuple: ($) =>
-      seq(alias($._start_of_named_tuple, "{"), $.named_expr, repeat(seq(",", $.named_expr)), optional(","), "}"),
+      seq(
+        alias($._start_of_named_tuple, "{"),
+        $.named_expr,
+        repeat(seq(",", $.named_expr)),
+        optional($._trailing_comma),
+        "}",
+      ),
 
     range: ($) => {
       const begin = field("begin", $._expression);
@@ -1423,6 +1438,8 @@ module.exports = grammar({
 
       return choice(
         prec("no_block_call", seq(macro_method, macro_arguments)),
+        // `{{ name.id }} a, b`
+        prec("no_block_call", seq(macro_method, field("arguments", alias($._macro_arguments, $.argument_list)))),
         prec("brace_block_call", seq(macro_method, macro_arguments, brace_block)),
         prec("do_end_block_call", seq(macro_method, macro_arguments, do_end_block)),
         prec("no_block_call", seq(field("receiver", $._expression), ".", type_method, type_arguments)),
@@ -1439,6 +1456,16 @@ module.exports = grammar({
         prec("ampersand_block_call", seq(ambiguous_call, argument_list_with_block)),
       );
     },
+
+    // Several arguments of a macro's own without parentheses. One alone would make `a {{ op }} b` read as a call, and
+    // after `{{ x }}`, a `-`, `[` or `*` goes on with the expression the macro stands for.
+    _macro_arguments: ($) =>
+      prec.right(
+        seq(
+          choice($.identifier, $.instance_var, $.class_var, $.string, $.unquoted_symbol),
+          repeat1(prec("comma", seq(",", $._expression))),
+        ),
+      ),
 
     implicit_object_method_identifier: ($) =>
       token(
@@ -1541,7 +1568,7 @@ module.exports = grammar({
         optional(seq($._expression, repeat(seq(",", $._expression)), ",")),
         $.implicit_object_call,
         repeat(seq(",", choice($._expression, $.implicit_object_call))),
-        optional(","),
+        optional($._trailing_comma),
         "}",
       ),
 
@@ -1564,8 +1591,11 @@ module.exports = grammar({
     },
 
     not: ($) => prec("unary_operator", seq("!", $._expression)),
-    and: ($) => prec.left("logical_and_operator", seq($._expression, "&&", $._expression)),
-    or: ($) => prec.left("logical_or_operator", seq($._expression, "||", $._expression)),
+    // `x || return {a, b}`: a jump may end a chain of `&&` and `||`.
+    and: ($) =>
+      prec.left("logical_and_operator", seq($._expression, "&&", choice($._expression, $.return, $.next, $.break))),
+    or: ($) =>
+      prec.left("logical_or_operator", seq($._expression, "||", choice($._expression, $.return, $.next, $.break))),
 
     additive_operator: ($) => {
       const operator = choice($.binary_plus, $.binary_minus, $.binary_wrapping_plus, $.binary_wrapping_minus);

@@ -105,6 +105,7 @@ enum Token {
     KEYWORD_NAME,
     SETTER_EQUALS,
     KEYWORD_LABEL,
+    CLOSING_COMMA,
 
     // Only used when error recovery mode is active
     ERROR_RECOVERY,
@@ -311,6 +312,21 @@ static bool check_for_heredoc_start(State *state, TSLexer *lexer, const bool *va
         return true;
     }
     return false;
+}
+
+// Looks past blank lines and comments for a closing bracket. ~keep
+static bool closes_literal(TSLexer *lexer) {
+    for (;;) {
+        if (iswspace(lexer->lookahead)) {
+            lex_advance(lexer);
+        } else if (lexer->lookahead == '#') {
+            while (!lexer->eof(lexer) && lexer->lookahead != '\n') {
+                lex_advance(lexer);
+            }
+        } else {
+            return lexer->lookahead == '}' || lexer->lookahead == ']';
+        }
+    }
 }
 
 static bool scan_whitespace(State *state, TSLexer *lexer, const bool *valid_symbols) {
@@ -1580,6 +1596,18 @@ static bool inner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols)
     }
 
     switch (lexer->lookahead) {
+        case ',':
+            if (valid_symbols[CLOSING_COMMA] && !valid_symbols[ERROR_RECOVERY]) {
+                lex_advance(lexer);
+                lexer->mark_end(lexer);
+                if (!closes_literal(lexer)) {
+                    return false;
+                }
+                lexer->result_symbol = CLOSING_COMMA;
+                return true;
+            }
+            break;
+
         case '{':
 
             lex_advance(lexer);
@@ -2405,6 +2433,7 @@ bool tree_sitter_crystal_external_scanner_scan(void *payload, TSLexer *lexer, co
     LOG_SYMBOL(KEYWORD_NAME);
     LOG_SYMBOL(SETTER_EQUALS);
     LOG_SYMBOL(KEYWORD_LABEL);
+    LOG_SYMBOL(CLOSING_COMMA);
     LOG_SYMBOL(ERROR_RECOVERY);
 
     bool result = inner_scan(payload, lexer, valid_symbols);

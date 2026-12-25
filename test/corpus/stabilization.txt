@@ -185,9 +185,9 @@ size = sizeof(UInt8*) &* count
   (assign
     (identifier)
     (uninitialized
-          (static_array_type
-            (constant)
-            (integer))))
+      (static_array_type
+        (constant)
+        (integer))))
   (assign
     (identifier)
     (op_call
@@ -575,3 +575,97 @@ buffer = uninitialized UInt8[{{ n }}]
       (static_array_type
         (constant)
         (macro_expression)))))
+
+================================================================================
+a comma after the arguments of a call that closes a literal
+================================================================================
+
+{a, b.read Int32,
+}
+{a => foo 1,
+}
+[foo 1,
+]
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (tuple
+    (identifier)
+    (call
+      (identifier)
+      (identifier)
+      (argument_list
+        (constant))))
+  (hash
+    (hash_entry
+      (identifier)
+      (call
+        (identifier)
+        (argument_list
+          (integer)))))
+  (array
+    (call
+      (identifier)
+      (argument_list
+        (integer)))))
+
+================================================================================
+jumps after logical operators
+================================================================================
+
+x || return {a, b}
+x && return 1
+x || break {a, b}
+x || next
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (or
+    (identifier)
+    (return
+      (tuple
+        (identifier)
+        (identifier))))
+  (and
+    (identifier)
+    (return
+      (integer)))
+  (or
+    (identifier)
+    (break
+      (tuple
+        (identifier)
+        (identifier))))
+  (or
+    (identifier)
+    (next)))
+
+================================================================================
+macros for hash entries, arguments without parentheses and escaped tags
+================================================================================
+
+{ {{k}} => 1, {{ **x }} }
+{{ name.id }} a, b
+\{% if a ||
+  b %}
+1
+\{% end %}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (hash
+    (hash_entry
+      (macro_expression)
+      (integer))
+    (macro_expression))
+  (call
+    (identifier)
+    (argument_list
+      (identifier)
+      (identifier)))
+  (macro_control)
+  (integer)
+  (macro_control))

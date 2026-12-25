@@ -24,15 +24,10 @@ The grammar reads a source file as written, without expanding macros. A `{% %}` 
 - `{% %}` tags that give alternatives for one part of a construct: a different value per branch after `=`, `(` or an
   operator, two `def` headers closed by one `end`, or branches of bare list elements. The branches are read one after
   the other; representing them would need the macro language as part of the tree.
-- Macro expressions standing for syntax: an operator (`a {{ op }} b`), several parameters or elements at once, or the
-  first argument of a call without parentheses (`{{ name.id }} a, b`).
-- Escaped macro tags (`\{% %}`) spread over several lines.
-
-Outside macros:
-
-- A comma that ends a line after the arguments of a call without parentheses, inside a tuple or hash
-  (`{a, b.read Int32,` then `}`), is read as continuing the arguments.
-- `return {a, b}` after `||`, where the brace is read as a block. Write `return({a, b})`.
+- Macro expressions standing for syntax: an operator (`a {{ op }} b`). A macro's call without parentheses needs two or
+  more arguments, the first a plain name, string or symbol: `{{ name.id }} value` could as well be an operator.
+- An escaped macro tag (`\{% %}`) spread over several lines, where a line ends in a word: a line goes on only after `,`,
+  `(`, `[`, `|`, `&`, `\` or the opening `\{%`.
 
 The body of a `macro` is a template and is one `macro_body` token.
 

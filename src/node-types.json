@@ -947,6 +947,10 @@
           "named": true
         },
         {
+          "type": "unquoted_symbol",
+          "named": true
+        },
+        {
           "type": "until",
           "named": true
         },
@@ -9364,6 +9368,10 @@
       "types": [
         {
           "type": "hash_entry",
+          "named": true
+        },
+        {
+          "type": "macro_expression",
           "named": true
         }
       ]
@@ -23650,6 +23658,11 @@
         ]
       }
     }
+  },
+  {
+    "type": "unquoted_symbol",
+    "named": true,
+    "fields": {}
   },
   {
     "type": "until",
